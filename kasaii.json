@@ -1,0 +1,138 @@
+{
+  "schema": 1,
+  "id": "meteo",
+  "version": "0.1.0",
+  "name": {
+    "es": "Meteo",
+    "en": "Meteo",
+    "fr": "Météo",
+    "it": "Meteo"
+  },
+  "summary": {
+    "es": "Avisos meteorológicos oficiales de AEMET, con sus zonas.",
+    "en": "Official AEMET weather warnings, with their areas.",
+    "fr": "Alertes météo officielles de l'AEMET, avec leurs zones.",
+    "it": "Allerte meteo ufficiali dell'AEMET, con le loro zone."
+  },
+  "description": {
+    "es": "Descarga cada 15 minutos los avisos amarillos, naranjas y rojos de AEMET (España) y los guarda en tu equipo. El modelo puede preguntar qué avisos hay en una zona o en unas coordenadas.\n\n- Sin clave de API ni registro.\n- Si los datos son antiguos, lo dice: nunca afirma que no hay avisos sin datos recientes.\n- Deja los avisos con sus polígonos en un GeoJSON local que puede leer Mapas.",
+    "en": "Downloads AEMET's yellow, orange and red warnings (Spain) every 15 minutes and keeps them on your computer. The model can ask which warnings apply to an area or to some coordinates.\n\n- No API key or sign-up.\n- If the data is old, it says so: it never claims there are no warnings without recent data.\n- Leaves the warnings and their polygons in a local GeoJSON file that Maps can read.",
+    "fr": "Télécharge toutes les 15 minutes les alertes jaunes, orange et rouges de l'AEMET (Espagne) et les garde sur votre ordinateur. Le modèle peut demander quelles alertes concernent une zone ou des coordonnées.\n\n- Sans clé d'API ni inscription.\n- Si les données sont anciennes, il le dit : il n'affirme jamais qu'il n'y a pas d'alertes sans données récentes.\n- Laisse les alertes et leurs polygones dans un fichier GeoJSON local que Cartes peut lire.",
+    "it": "Scarica ogni 15 minuti le allerte gialle, arancioni e rosse dell'AEMET (Spagna) e le conserva sul tuo computer. Il modello può chiedere quali allerte riguardano una zona o delle coordinate.\n\n- Senza chiave API né registrazione.\n- Se i dati sono vecchi, lo dice: non afferma mai che non ci sono allerte senza dati recenti.\n- Lascia le allerte con i loro poligoni in un file GeoJSON locale che Mappe può leggere."
+  },
+  "emoji": "🌦️",
+  "icon": "assets/icon.svg",
+  "screenshots": [
+    "assets/screenshot-1.png",
+    "assets/screenshot-2.png"
+  ],
+  "category": "utilities",
+  "tags": [
+    "meteo",
+    "aemet",
+    "avisos",
+    "españa",
+    "geojson"
+  ],
+  "tools": [
+    {
+      "name": "meteo_alerts",
+      "description": {
+        "es": "Avisos activos o próximos, por zona y nivel",
+        "en": "Active or upcoming warnings, by area and level",
+        "fr": "Alertes en cours ou à venir, par zone et niveau",
+        "it": "Allerte attive o imminenti, per zona e livello"
+      },
+      "examples": {
+        "es": [
+          "¿Hay avisos naranjas en Alicante?"
+        ],
+        "en": [
+          "Are there orange warnings in Alicante?"
+        ],
+        "fr": [
+          "Y a-t-il des alertes orange à Alicante ?"
+        ],
+        "it": [
+          "Ci sono allerte arancioni ad Alicante?"
+        ]
+      }
+    },
+    {
+      "name": "meteo_alerts_at_point",
+      "description": {
+        "es": "Avisos cuya zona contiene unas coordenadas",
+        "en": "Warnings whose area contains some coordinates",
+        "fr": "Alertes dont la zone contient des coordonnées",
+        "it": "Allerte la cui zona contiene delle coordinate"
+      },
+      "examples": {
+        "es": [
+          "¿Hay algún aviso donde estoy?"
+        ],
+        "en": [
+          "Is there any warning where I am?"
+        ],
+        "fr": [
+          "Y a-t-il une alerte là où je suis ?"
+        ],
+        "it": [
+          "C'è qualche allerta dove mi trovo?"
+        ]
+      }
+    },
+    {
+      "name": "meteo_update",
+      "description": {
+        "es": "Descarga los avisos ahora",
+        "en": "Downloads the warnings now",
+        "fr": "Télécharge les alertes maintenant",
+        "it": "Scarica le allerte ora"
+      }
+    }
+  ],
+  "requirements": {
+    "os": [
+      "linux",
+      "macos",
+      "windows"
+    ],
+    "ram_gb": 0.1,
+    "disk_gb": 0.05,
+    "disk_after_setup_gb": 0.05,
+    "programs": []
+  },
+  "permissions": {
+    "network": {
+      "es": "Solo descarga los avisos públicos de www.aemet.es. No envía ningún dato tuyo.",
+      "en": "Only downloads public warnings from www.aemet.es. It sends none of your data.",
+      "fr": "Télécharge uniquement les alertes publiques de www.aemet.es. N'envoie aucune de vos données.",
+      "it": "Scarica solo le allerte pubbliche da www.aemet.es. Non invia nessun tuo dato."
+    }
+  },
+  "data": [
+    "data/"
+  ],
+  "install": {
+    "posix": [
+      "bash",
+      "install.sh",
+      "--home",
+      "{target}",
+      "--no-service",
+      "-y"
+    ],
+    "windows": [
+      "powershell",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      "install.ps1",
+      "-Target",
+      "{target}",
+      "-NoService"
+    ]
+  },
+  "license": "GPL-3.0-or-later",
+  "homepage": "https://github.com/maxlinux2000/mcp-meteo"
+}

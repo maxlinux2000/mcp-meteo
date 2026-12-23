@@ -1,0 +1,99 @@
+🇪🇸 [Español](README.md) · 🇬🇧 [English](README.en.md) · 🇫🇷 [Français](README.fr.md) · 🇮🇹 [Italiano](README.it.md)
+
+# mcp-meteo
+
+Servidor MCP con los avisos meteorológicos oficiales de [AEMET](https://www.aemet.es) (España) para la IA local de KASAII.
+
+## Qué hace
+
+- Descarga cada 15 minutos los avisos amarillos, naranjas y rojos de AEMET y los guarda en el equipo.
+- El modelo puede preguntar qué avisos hay en una zona («¿hay avisos en Alicante?») o en unas coordenadas («¿hay algún aviso donde estoy?»).
+- Si los datos son antiguos o no hay conexión, lo dice. **Nunca responde «no hay avisos» sin datos recientes.**
+- Deja los avisos con sus polígonos en un GeoJSON local, para que Mapas u otro servidor los dibuje o los cruce con rutas.
+- No necesita clave de API ni registro: usa los canales públicos RSS de AEMET.
+
+## Capturas
+
+![Panel de avisos (datos de ejemplo)](assets/screenshot-1.png)
+![Elección de zonas, tema oscuro](assets/screenshot-2.png)
+
+Las capturas usan datos de ejemplo.
+
+## Instalación desde la tienda de KASAII
+
+Abre la tienda de KASAII, busca **Meteo** y pulsa «Instalar». KASAII lo arranca solo y no hace falta configurar nada.
+
+## Instalación a mano
+
+Necesitas Python 3.9 o posterior. El instalador copia el servidor a `~/IA/MCP/meteo/` (o a `$IA_DIR/MCP/meteo/`), crea su entorno de Python y no arranca nada ni crea servicios.
+
+**Linux y macOS**
+
+```sh
+git clone https://github.com/maxlinux2000/mcp-meteo
+cd mcp-meteo
+./install.sh --home ~/IA/MCP/meteo --no-service -y
+```
+
+**Windows (PowerShell)**
+
+```powershell
+git clone https://github.com/maxlinux2000/mcp-meteo
+cd mcp-meteo
+powershell -ExecutionPolicy Bypass -File install.ps1 -Target "$env:USERPROFILE\IA\MCP\meteo" -NoService
+```
+
+Después abre KASAII o pulsa ▶ en 🧠 → Servidores MCP. Sin KASAII, ejecuta `start-mcp-meteo.sh` (o `start-mcp-meteo.bat`). Para usarlo como servicio de systemd sin KASAII, instala con `--service`.
+
+Para desinstalar: `./install.sh --home ~/IA/MCP/meteo --uninstall`.
+
+## Configuración inicial
+
+No hace falta. Por defecto descarga los avisos de toda España. En el panel (pestaña de Meteo en KASAII) puedes:
+
+- **Zonas:** limitar los avisos a una o varias comunidades autónomas.
+- **Ajustes:** cada cuántos minutos se descarga, a partir de cuándo los datos se consideran anticuados, cuántas horas mira hacia delante y el tamaño de página de las respuestas.
+
+El token de acceso está en `mcp-meteo.env`, dentro de la carpeta del servidor. Se crea solo y se conserva al reinstalar.
+
+## Herramientas
+
+| Herramienta | Entrada | Devuelve |
+| --- | --- | --- |
+| `meteo_alerts` | `area?`, `min_level?` (`yellow`, `orange`, `red`), `hours?`, `page?` | Avisos activos o próximos que cumplen los filtros |
+| `meteo_alerts_at_point` | `lat`, `lon`, `hours?` | Avisos cuya zona oficial contiene ese punto |
+| `meteo_update` | — | Descarga los avisos ahora |
+
+Todas las respuestas empiezan con la hora de los datos y terminan citando a AEMET. Ejemplo:
+
+```text
+Datos de AEMET de 23/12 22:59.
+Avisos: 1
+
+NARANJA · Lluvias · Litoral sur de Alicante
+De 23/12 21:59 a 24/12 04:59 · en vigor
+Precipitación acumulada en una hora: 40 mm · probabilidad 40%-70%
+
+Fuente: AEMET
+```
+
+### Capa para Mapas
+
+Cada descarga reescribe `data/avisos.geojson` (escritura atómica). Es un `FeatureCollection` con un `MultiPolygon` por aviso, en coordenadas `[lon, lat]` (WGS 84). Cada aviso lleva `level` (`amarillo`, `naranja`, `rojo`), `level_rank` (1 a 3), `phenomenon`, `area`, `onset`, `expires`, `headline` y los textos en español e inglés. La colección indica en `updated` la hora de la descarga.
+
+Otro servidor puede leerlo de dos formas:
+
+- del fichero, en `~/IA/MCP/meteo/data/avisos.geojson`;
+- por HTTP, en la dirección `geojson_url` de `mcp.json` (solo desde este equipo).
+
+## Requisitos
+
+- Linux, macOS o Windows, con Python 3.9 o posterior.
+- Conexión a internet para descargar los avisos (solo `www.aemet.es`). Sin conexión responde con los últimos datos e indica su hora.
+- Única dependencia: `certifi`.
+
+## Licencia
+
+GPL-3.0-or-later. Ver [LICENSE](LICENSE) y [THIRD_PARTY.md](THIRD_PARTY.md).
+
+Datos meteorológicos: © AEMET. Agencia Estatal de Meteorología. Uso autorizado citando a AEMET como autora.

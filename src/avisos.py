@@ -1,0 +1,568 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 maxlinux2000
+"""Avisos meteorológicos de AEMET: descarga, lectura CAP y consultas.
+
+Flujo:
+1. Se descarga el canal RSS de AEMET (España o una comunidad).
+2. Su primer elemento enlaza un .tar.gz con todos los avisos activos; si no
+   está, se descargan los mensajes CAP sueltos que enlaza el canal.
+3. Cada mensaje CAP (XML) se convierte en un aviso con su nivel, fenómeno,
+   vigencia y polígonos.
+4. Se descartan los avisos verdes, los caducados y los sustituidos por un
+   Update, y el resultado se guarda en data/avisos.geojson (escritura atómica).
+
+Todas las consultas leen lo que hay en memoria: no hay red en las herramientas,
+salvo en meteo_update.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import ssl
+import tarfile
+import threading
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+
+from i18n import t
+
+VERSION = "0.1.0"
+USER_AGENT = f"mcp-meteo/{VERSION} (+https://github.com/maxlinux2000/mcp-meteo)"
+FEED_BASE = "https://www.aemet.es/documentos_d/eltiempo/prediccion/avisos/rss/"
+AEMET_WEB = "https://www.aemet.es/es/eltiempo/prediccion/avisos"
+CAP_NS = "{urn:oasis:names:tc:emergency:cap:1.2}"
+MAX_DOWNLOAD = 30 * 1024 * 1024
+MAX_SINGLE_FILES = 400
+
+# Ámbitos de los canales de AEMET. "AE" es España entera; "ACxx", una comunidad.
+CHANNELS = [
+    ("AE", "España"),
+    ("AC61", "Andalucía"),
+    ("AC62", "Aragón"),
+    ("AC63", "Asturias"),
+    ("AC64", "Illes Balears"),
+    ("AC65", "Canarias"),
+    ("AC66", "Cantabria"),
+    ("AC67", "Castilla y León"),
+    ("AC68", "Castilla-La Mancha"),
+    ("AC69", "Cataluña"),
+    ("AC70", "Extremadura"),
+    ("AC71", "Galicia"),
+    ("AC72", "Comunidad de Madrid"),
+    ("AC73", "Región de Murcia"),
+    ("AC74", "Navarra"),
+    ("AC75", "País Vasco"),
+    ("AC76", "La Rioja"),
+    ("AC77", "Comunitat Valenciana"),
+    ("AC78", "Ceuta"),
+    ("AC79", "Melilla"),
+]
+CHANNEL_NAMES = dict(CHANNELS)
+
+LEVELS = {"amarillo": 1, "naranja": 2, "rojo": 3}
+SEVERITY_LEVEL = {"moderate": "amarillo", "severe": "naranja", "extreme": "rojo"}
+LEVEL_ALIASES = {
+    "amarillo": "amarillo", "yellow": "amarillo", "jaune": "amarillo", "giallo": "amarillo",
+    "naranja": "naranja", "orange": "naranja", "arancione": "naranja",
+    "rojo": "rojo", "red": "rojo", "rouge": "rojo", "rosso": "rojo",
+}
+
+# Nombres de nivel y de fenómeno para mostrar (se traducen con t()).
+LEVEL_LABELS = {"amarillo": "Amarillo", "naranja": "Naranja", "rojo": "Rojo"}
+PHENOMENA = {
+    "PR": "Lluvias", "NE": "Nevadas", "VI": "Vientos", "TO": "Tormentas",
+    "AT": "Temperaturas máximas", "BT": "Temperaturas mínimas", "CO": "Costeros",
+    "VS": "Polvo en suspensión", "AL": "Aludes", "GA": "Galernas",
+    "RI": "Rissagues", "NI": "Nieblas", "DH": "Deshielos",
+}
+
+DEFAULT_CONFIG = {
+    "channels": ["AE"],
+    "interval_min": 15,
+    "max_age_min": 60,
+    "hours": 48,
+    "page_chars": 4000,
+}
+LIMITS = {"interval_min": (5, 1440), "max_age_min": (15, 1440), "hours": (1, 168), "page_chars": (1000, 20000)}
+
+
+class UserError(Exception):
+    """Error que ve el usuario. El texto va en español y se traduce al final."""
+
+    def __init__(self, text: str, **values):
+        super().__init__(text)
+        self.text = text
+        self.values = values
+
+    def translate(self, lang: str) -> str:
+        return t(self.text, lang, **self.values)
+
+
+# ---------------------------------------------------------------- ficheros
+
+def write_atomic(path: Path, data: bytes | str) -> None:
+    """Escribe a un temporal y lo renombra, para que nadie lea un fichero a medias."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data.encode("utf-8") if isinstance(data, str) else data)
+    for attempt in range(10):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # Windows: otro proceso lo tiene abierto un instante
+            if attempt == 9:
+                raise
+            time.sleep(0.1)
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+# ---------------------------------------------------------------- red
+
+def _ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def download(url: str, timeout: int = 30) -> bytes:
+    if urlparse(url).scheme != "https":
+        raise UserError("Solo se aceptan direcciones https: {url}", url=url)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+        data = resp.read(MAX_DOWNLOAD + 1)
+    if len(data) > MAX_DOWNLOAD:
+        raise UserError("La respuesta de AEMET es demasiado grande")
+    return data
+
+
+def feed_url(channel: str) -> str:
+    return f"{FEED_BASE}CAP_AF{channel}_RSS.xml"
+
+
+def feed_links(xml_bytes: bytes, base: str) -> list[str]:
+    """Enlaces de un canal RSS 2.0 o Atom, en el orden del canal."""
+    root = ET.fromstring(xml_bytes)
+    links: list[str] = []
+    for el in root.iter():
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag == "item":
+            link = el.findtext("link") or el.findtext("guid")
+            if link:
+                links.append(urljoin(base, link.strip()))
+        elif tag == "entry":
+            for child in el:
+                if child.tag.rsplit("}", 1)[-1] == "link" and child.get("href"):
+                    links.append(urljoin(base, child.get("href").strip()))
+                    break
+    return links
+
+
+def cap_files_from_tar(data: bytes) -> list[bytes]:
+    """Mensajes CAP de un .tar.gz. Solo lee ficheros normales .xml, sin extraer a disco."""
+    out: list[bytes] = []
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+        for member in tar.getmembers():
+            if member.isfile() and member.name.lower().endswith(".xml") and member.size < 5 * 1024 * 1024:
+                fh = tar.extractfile(member)
+                if fh:
+                    out.append(fh.read())
+    return out
+
+
+# ---------------------------------------------------------------- CAP
+
+def _txt(el, name: str) -> str:
+    found = el.find(CAP_NS + name)
+    return (found.text or "").strip() if found is not None and found.text else ""
+
+
+def _named_values(info, element: str) -> dict[str, str]:
+    values = {}
+    for item in info.findall(CAP_NS + element):
+        values[_txt(item, "valueName")] = _txt(item, "value")
+    return values
+
+
+def parse_time(value: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def parse_polygon(text: str) -> list[list[float]]:
+    """'lat,lon lat,lon …' de CAP → [[lon, lat], …] de GeoJSON, con el anillo cerrado."""
+    ring = []
+    for pair in text.split():
+        try:
+            lat, lon = (float(v) for v in pair.split(","))
+        except ValueError:
+            continue
+        ring.append([lon, lat])
+    if len(ring) >= 3 and ring[0] != ring[-1]:
+        ring.append(ring[0])
+    return ring if len(ring) >= 4 else []
+
+
+def _info_text(info) -> dict[str, str]:
+    params = _named_values(info, "parameter")
+    detail = params.get("AEMET-Meteoalerta parametro", "")
+    parts = detail.split(";")
+    return {
+        "headline": _txt(info, "headline"),
+        "event": _txt(info, "event"),
+        "description": _txt(info, "description"),
+        "instruction": _txt(info, "instruction"),
+        "parameter": f"{parts[1]}: {parts[2]}" if len(parts) >= 3 else detail,
+        "area": _txt(info.find(CAP_NS + "area"), "areaDesc") if info.find(CAP_NS + "area") is not None else "",
+        "web": _txt(info, "web"),
+    }
+
+
+def parse_cap(xml_bytes: bytes) -> dict | None:
+    """Un mensaje CAP de AEMET → un aviso, o None si no es un aviso amarillo, naranja o rojo."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return None
+    if root.tag != CAP_NS + "alert":
+        return None
+    infos = root.findall(CAP_NS + "info")
+    if not infos:
+        return None
+    by_lang = {(_txt(i, "language") or "es-ES")[:2].lower(): i for i in infos}
+    main = by_lang.get("es")
+    if main is None:
+        main = infos[0]
+
+    params = _named_values(main, "parameter")
+    level = (params.get("AEMET-Meteoalerta nivel") or "").strip().lower()
+    if level not in LEVELS:
+        level = SEVERITY_LEVEL.get(_txt(main, "severity").lower(), "")
+    if level not in LEVELS:  # verde / sin aviso (Minor)
+        return None
+
+    area = main.find(CAP_NS + "area")
+    polygons, zone = [], ""
+    if area is not None:
+        for poly in area.findall(CAP_NS + "polygon"):
+            ring = parse_polygon(poly.text or "")
+            if ring:
+                polygons.append(ring)
+        zone = _named_values(area, "geocode").get("AEMET-Meteoalerta zona", "")
+
+    code = _named_values(main, "eventCode").get("AEMET-Meteoalerta fenomeno", "").split(";")[0].strip()
+    refs = [r.split(",")[1] for r in _txt(root, "references").split() if r.count(",") >= 2]
+    onset = _txt(main, "onset") or _txt(main, "effective")
+    return {
+        "id": _txt(root, "identifier"),
+        "sent": _txt(root, "sent"),
+        "msg_type": _txt(root, "msgType"),
+        "references": refs,
+        "effective": _txt(main, "effective"),
+        "onset": onset,
+        "expires": _txt(main, "expires"),
+        "level": level,
+        "phenomenon": code,
+        "zone": zone,
+        "coastal": zone.upper().endswith("C"),
+        "probability": params.get("AEMET-Meteoalerta probabilidad", ""),
+        "text": {lang: _info_text(info) for lang, info in by_lang.items() if lang in ("es", "en")},
+        "polygons": polygons,
+    }
+
+
+def current_alerts(alerts: list[dict], now: datetime) -> list[dict]:
+    """Quita duplicados, los sustituidos por un Update, las bajas y los caducados."""
+    unique = {a["id"]: a for a in alerts if a.get("id")}
+    replaced = {ref for a in unique.values() for ref in a["references"]}
+    out = []
+    for alert in unique.values():
+        if alert["id"] in replaced:
+            continue
+        onset, expires = parse_time(alert["onset"]), parse_time(alert["expires"])
+        if not expires or expires <= now:
+            continue
+        # AEMET da de baja avisos con un Update que caduca en el mismo instante en que se emite.
+        if parse_time(alert["effective"]) and parse_time(alert["effective"]) >= expires:
+            continue
+        if onset and onset >= expires:
+            continue
+        out.append(alert)
+    out.sort(key=lambda a: (-LEVELS[a["level"]], a["onset"], a["text"].get("es", {}).get("area", "")))
+    return out
+
+
+# ---------------------------------------------------------------- geometría
+
+def point_in_ring(lon: float, lat: float, ring: list[list[float]]) -> bool:
+    """Prueba del rayo: ¿está el punto dentro del anillo?"""
+    inside = False
+    j = len(ring) - 1
+    for i in range(len(ring)):
+        xi, yi = ring[i]
+        xj, yj = ring[j]
+        if (yi > lat) != (yj > lat) and lon < (xj - xi) * (lat - yi) / (yj - yi) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def alert_contains(alert: dict, lat: float, lon: float) -> bool:
+    return any(point_in_ring(lon, lat, ring) for ring in alert["polygons"])
+
+
+def to_geojson(alerts: list[dict], updated: str | None) -> dict:
+    features = []
+    for a in alerts:
+        es = a["text"].get("es", {})
+        props = {k: a[k] for k in ("id", "zone", "level", "phenomenon", "onset", "expires", "sent", "probability", "coastal")}
+        props.update({
+            "level_rank": LEVELS[a["level"]],
+            "area": es.get("area", ""),
+            "headline": es.get("headline", ""),
+            "parameter": es.get("parameter", ""),
+            "text": a["text"],
+            "references": a["references"],
+            "effective": a["effective"],
+            "msg_type": a["msg_type"],
+        })
+        features.append({
+            "type": "Feature",
+            "properties": props,
+            "geometry": {"type": "MultiPolygon", "coordinates": [[ring] for ring in a["polygons"]]},
+        })
+    return {
+        "type": "FeatureCollection",
+        "updated": updated,
+        "source": "AEMET",
+        "attribution": "© AEMET. Agencia Estatal de Meteorología",
+        "features": features,
+    }
+
+
+def from_geojson(doc: dict) -> list[dict]:
+    alerts = []
+    for f in doc.get("features", []):
+        p = f.get("properties", {})
+        try:
+            alerts.append({
+                "id": p["id"], "sent": p.get("sent", ""), "msg_type": p.get("msg_type", ""),
+                "references": p.get("references", []), "effective": p.get("effective", ""),
+                "onset": p.get("onset", ""), "expires": p.get("expires", ""), "level": p["level"],
+                "phenomenon": p.get("phenomenon", ""), "zone": p.get("zone", ""),
+                "coastal": p.get("coastal", False), "probability": p.get("probability", ""),
+                "text": p.get("text", {}),
+                "polygons": [poly[0] for poly in f.get("geometry", {}).get("coordinates", []) if poly],
+            })
+        except (KeyError, TypeError, IndexError):
+            continue
+    return [a for a in alerts if a["level"] in LEVELS]
+
+
+# ---------------------------------------------------------------- textos
+
+def text_lang(lang: str) -> str:
+    """AEMET publica en español e inglés: es para es, en para en, fr e it."""
+    return "es" if lang == "es" else "en"
+
+
+def fmt_time(value: str) -> str:
+    when = parse_time(value)
+    return when.strftime("%d/%m %H:%M") if when else "?"
+
+
+def phenomenon_label(alert: dict, lang: str) -> str:
+    code = alert["phenomenon"]
+    return t(PHENOMENA[code], lang) if code in PHENOMENA else (code or t("Aviso", lang))
+
+
+def describe(alert: dict, lang: str, active: bool = False) -> str:
+    """Un aviso en tres líneas cortas, para el modelo."""
+    txt = alert["text"].get(text_lang(lang)) or alert["text"].get("es") or {}
+    area = (alert["text"].get("es") or txt).get("area", alert["zone"])
+    when = t("De {inicio} a {fin}", lang, inicio=fmt_time(alert["onset"]), fin=fmt_time(alert["expires"]))
+    lines = [
+        f"{t(LEVEL_LABELS[alert['level']], lang).upper()} · {phenomenon_label(alert, lang)} · {area}"
+        + (f" ({t('costa', lang)})" if alert["coastal"] else ""),
+        when + (f" · {t('en vigor', lang)}" if active else ""),
+    ]
+    extra = [x for x in (txt.get("parameter"), alert["probability"] and t("probabilidad {p}", lang, p=alert["probability"])) if x]
+    if extra:
+        lines.append(" · ".join(extra))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- estado
+
+class Avisos:
+    """Estado del servidor: configuración, avisos en memoria y descarga programada."""
+
+    def __init__(self, home: Path):
+        self.home = Path(home)
+        self.data = self.home / "data"
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.geojson_path = self.data / "avisos.geojson"
+        self.lock = threading.Lock()
+        self.busy = False
+        self.config = self._load_config()
+        self.state = read_json(self.data / "state.json", {})
+        doc = read_json(self.geojson_path, {})
+        self.alerts = from_geojson(doc) if isinstance(doc, dict) else []
+
+    # -- configuración
+
+    def _load_config(self) -> dict:
+        cfg = dict(DEFAULT_CONFIG)
+        saved = read_json(self.data / "config.json", {})
+        if isinstance(saved, dict):
+            cfg.update({k: v for k, v in saved.items() if k in DEFAULT_CONFIG})
+        return self._clean(cfg)
+
+    @staticmethod
+    def _clean(cfg: dict) -> dict:
+        channels = [c for c in cfg.get("channels", []) if c in CHANNEL_NAMES]
+        if not channels or "AE" in channels:
+            channels = ["AE"]
+        cfg["channels"] = channels
+        for key, (low, high) in LIMITS.items():
+            try:
+                cfg[key] = max(low, min(high, int(cfg[key])))
+            except (TypeError, ValueError):
+                cfg[key] = DEFAULT_CONFIG[key]
+        return cfg
+
+    def save_settings(self, values: dict) -> None:
+        cfg = dict(self.config)
+        for key in LIMITS:
+            if key in values:
+                try:
+                    int(values[key])
+                except (TypeError, ValueError):
+                    raise UserError("Valor no válido en {campo}", campo=key)
+                cfg[key] = values[key]
+        if "channels" in values:
+            if not isinstance(values["channels"], list):
+                raise UserError("Lista de zonas no válida")
+            cfg["channels"] = values["channels"]
+        self.config = self._clean(cfg)
+        write_atomic(self.data / "config.json", json.dumps(self.config, ensure_ascii=False, indent=2))
+
+    def _save_state(self) -> None:
+        write_atomic(self.data / "state.json", json.dumps(self.state, ensure_ascii=False, indent=2))
+
+    # -- antigüedad
+
+    def updated(self) -> datetime | None:
+        return parse_time(self.state.get("updated", ""))
+
+    def age_min(self, now: datetime | None = None) -> float | None:
+        when = self.updated()
+        if not when:
+            return None
+        return ((now or datetime.now(timezone.utc)) - when).total_seconds() / 60
+
+    def is_stale(self, now: datetime | None = None) -> bool:
+        age = self.age_min(now)
+        return age is None or age > self.config["max_age_min"]
+
+    # -- descarga
+
+    def fetch(self) -> int:
+        """Descarga los avisos de los canales elegidos. Devuelve cuántos hay activos."""
+        with self.lock:
+            if self.busy:
+                raise UserError("Ya hay una descarga en marcha")
+            self.busy = True
+        self.state["last_attempt"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        try:
+            caps: list[bytes] = []
+            for channel in self.config["channels"]:
+                caps += self._fetch_channel(channel)
+            now = datetime.now(timezone.utc)
+            parsed = [a for a in (parse_cap(c) for c in caps) if a]
+            alerts = current_alerts(parsed, now)
+            stamp = now.isoformat(timespec="seconds")
+            write_atomic(self.geojson_path, json.dumps(to_geojson(alerts, stamp), ensure_ascii=False))
+            self.alerts = alerts
+            self.state.update({"updated": stamp, "error": "", "messages": len(caps)})
+            print(f"[mcp-meteo] {len(alerts)} avisos activos ({len(caps)} mensajes CAP)", flush=True)
+            return len(alerts)
+        except Exception as exc:  # se conserva el fichero anterior
+            self.state["error"] = exc.translate("es") if isinstance(exc, UserError) else f"{type(exc).__name__}: {exc}"
+            print(f"[mcp-meteo] error al descargar: {self.state['error']}", flush=True)
+            raise UserError("No se han podido descargar los avisos: {error}", error=self.state["error"]) from exc
+        finally:
+            self._save_state()
+            self.busy = False
+
+    def _fetch_channel(self, channel: str) -> list[bytes]:
+        url = feed_url(channel)
+        links = feed_links(download(url), url)
+        archives = [u for u in links if u.lower().endswith((".tar.gz", ".tgz", ".tar"))]
+        if archives:
+            return cap_files_from_tar(download(archives[0], timeout=60))
+        singles = [u for u in links if u.lower().endswith(".xml")][:MAX_SINGLE_FILES]
+        return [download(u) for u in singles]
+
+    def schedule(self, stop: threading.Event) -> None:
+        """Hilo de fondo: descarga al arrancar y luego cada `interval_min` minutos."""
+        while not stop.is_set():
+            last = parse_time(self.state.get("last_attempt", ""))
+            due = not last or datetime.now(timezone.utc) - last >= timedelta(minutes=self.config["interval_min"])
+            if due and not self.busy:
+                try:
+                    self.fetch()
+                except UserError:
+                    pass
+            stop.wait(20)
+
+    # -- consultas
+
+    def query(self, *, hours: int | None = None, area: str = "", min_level: str = "",
+              lat: float | None = None, lon: float | None = None, now: datetime | None = None) -> list[dict]:
+        now = now or datetime.now(timezone.utc)
+        limit = now + timedelta(hours=hours or self.config["hours"])
+        rank = LEVELS.get(LEVEL_ALIASES.get((min_level or "").strip().lower(), ""), 1)
+        needle = fold(area)
+        out = []
+        for a in self.alerts:
+            expires, onset = parse_time(a["expires"]), parse_time(a["onset"])
+            if not expires or expires <= now or (onset and onset > limit):
+                continue
+            if LEVELS[a["level"]] < rank:
+                continue
+            if needle and needle not in fold(" ".join(
+                    [a["zone"]] + [x.get("area", "") + " " + x.get("headline", "") for x in a["text"].values()])):
+                continue
+            if lat is not None and lon is not None and not alert_contains(a, lat, lon):
+                continue
+            out.append(a)
+        return out
+
+    def is_active_now(self, alert: dict, now: datetime | None = None) -> bool:
+        onset = parse_time(alert["onset"])
+        return not onset or onset <= (now or datetime.now(timezone.utc))
+
+
+def fold(text: str) -> str:
+    """Minúsculas y sin acentos, para comparar nombres de zonas."""
+    import unicodedata
+    norm = unicodedata.normalize("NFKD", text or "")
+    return "".join(c for c in norm if not unicodedata.combining(c)).lower()

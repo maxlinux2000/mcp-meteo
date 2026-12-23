@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 maxlinux2000
+"""Prueba de arranque, MCP, seguridad, segunda copia y parada (sin red: la descarga falla y no importa)."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def request(url, data=None, headers=None, method=None):
+    req = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None,
+                                 headers={"Content-Type": "application/json", **(headers or {})}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            body = resp.read()
+            return resp.status, json.loads(body) if body else None
+    except urllib.error.HTTPError as exc:
+        return exc.code, None
+
+
+class ServerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        env = dict(os.environ, MCP_METEO_HOME=cls.tmp, KASAII_LANG="es", PYTHONUNBUFFERED="1",
+                   HTTPS_PROXY="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9", NO_PROXY="127.0.0.1,localhost")
+        cls.env = env
+        cls.proc = subprocess.Popen([sys.executable, "-X", "utf8", str(ROOT / "src" / "server.py")], env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        mcp_json = Path(cls.tmp) / "mcp.json"
+        for _ in range(100):
+            if mcp_json.exists():
+                break
+            time.sleep(0.1)
+        cls.info = json.loads(mcp_json.read_text(encoding="utf-8"))
+        cls.base = cls.info["url"].rsplit("/mcp", 1)[0]
+        env_file = (Path(cls.tmp) / "mcp-meteo.env").read_text(encoding="utf-8")
+        cls.token = env_file.split("MCP_METEO_TOKEN=")[1].strip()
+        cls.auth = {"Authorization": f"Bearer {cls.token}"}
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.proc.poll() is None:
+            cls.proc.kill()
+        cls.proc.wait()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def rpc(self, method, params=None, headers=None, mid=1):
+        return request(self.base + "/mcp", {"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}},
+                       {**self.auth, **(headers or {})})
+
+    def test_1_mcp_json(self):
+        self.assertEqual(self.info["name"], "meteo")
+        self.assertEqual(self.info["auth"], {"type": "bearer", "token_env": "MCP_METEO_TOKEN"})
+        self.assertEqual(self.info["display_name"]["it"], "Meteo")
+        self.assertTrue(self.info["web_url"].endswith("/"))
+
+    def test_2_mcp_protocol(self):
+        code, _ = request(self.base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        self.assertEqual(code, 401)
+        code, reply = self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                              "clientInfo": {"name": "test", "version": "0"}})
+        self.assertEqual(reply["result"]["protocolVersion"], "2025-03-26")
+        code, _ = request(self.base + "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, self.auth)
+        self.assertEqual(code, 202)
+        _, reply = self.rpc("tools/list")
+        self.assertEqual([t["name"] for t in reply["result"]["tools"]],
+                         ["meteo_alerts", "meteo_alerts_at_point", "meteo_update"])
+        _, reply = self.rpc("tools/call", {"name": "meteo_alerts", "arguments": {}}, {"X-Kasaii-Lang": "fr"})
+        text = reply["result"]["content"][0]["text"]
+        self.assertIn("je ne peux pas confirmer", text)  # sin datos nunca dice «no hay avisos»
+        _, reply = self.rpc("tools/call", {"name": "meteo_alerts_at_point", "arguments": {"lat": "x"}})
+        self.assertTrue(reply["result"]["isError"])
+        _, reply = self.rpc("nada")
+        self.assertEqual(reply["error"]["code"], -32601)
+
+    def test_3_security(self):
+        code, _ = self.rpc("ping", headers={"Origin": "https://malo.example"})
+        self.assertEqual(code, 403)
+        code, _ = request(self.base + "/api/fetch", {}, method="POST")
+        self.assertEqual(code, 403)  # sin X-METEO-UI
+        code, _ = request(self.base + "/api/state", headers={"Host": "malo.example"})
+        self.assertEqual(code, 403)
+        code, state = request(self.base + "/api/state?lang=it")
+        self.assertEqual(code, 200)
+        self.assertEqual(state["channels"][0]["name"], "Tutta la Spagna")
+        code, ok = request(self.base + "/api/settings", {"settings": {"hours": 24}}, {"X-METEO-UI": "1"})
+        self.assertEqual(code, 200)
+        code, geo = request(self.base + "/avisos.geojson")
+        self.assertEqual(code, 200)
+
+    def test_4_second_copy_and_stop(self):
+        second = subprocess.run([sys.executable, str(ROOT / "src" / "server.py")], env=self.env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(second.returncode, 1)
+        self.assertIn("ya hay una copia", second.stderr)
+        if os.name == "nt":
+            self.proc.terminate()
+        else:
+            self.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(self.proc.wait(timeout=10), 0 if os.name != "nt" else self.proc.returncode)
+
+
+if __name__ == "__main__":
+    unittest.main()
