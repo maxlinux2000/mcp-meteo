@@ -66,6 +66,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.info["auth"], {"type": "bearer", "token_env": "MCP_METEO_TOKEN"})
         self.assertEqual(self.info["display_name"]["it"], "Meteo")
         self.assertTrue(self.info["web_url"].endswith("/"))
+        self.assertNotIn("geojson_url", self.info)
         layer = self.info["layers"][0]
         self.assertEqual((layer["id"], layer["kind"], layer["refresh_s"]), ("meteo-alerts", "alerts", 60))
         self.assertEqual(layer["url"], self.base + "/avisos.geojson")

@@ -193,6 +193,19 @@ class StateTests(unittest.TestCase):
         again = avisos.Avisos(self.home)                          # se recarga del GeoJSON
         self.assertEqual(len(again.query(hours=48)), 2)
 
+    def test_upgrade_rewrites_old_layer(self):
+        av = avisos.Avisos(self.home)
+        av.fetch()
+        path = self.home / "data" / "avisos.geojson"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        for key in ("checked", "coverage", "max_age_min"):  # así era el fichero de la v0.1.0
+            doc.pop(key)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        avisos.Avisos(self.home)                                  # arranque sin red
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["checked"], av.state["updated"])
+        self.assertEqual(doc["coverage"], avisos.COVERAGE_AE)
+
     def test_failed_fetch_keeps_data(self):
         av = avisos.Avisos(self.home)
         av.fetch()

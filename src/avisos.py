@@ -31,7 +31,7 @@ from urllib.parse import urljoin, urlparse
 
 from i18n import t
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 USER_AGENT = f"mcp-meteo/{VERSION} (+https://github.com/maxlinux2000/mcp-meteo)"
 FEED_BASE = "https://www.aemet.es/documentos_d/eltiempo/prediccion/avisos/rss/"
 AEMET_WEB = "https://www.aemet.es/es/eltiempo/prediccion/avisos"
@@ -476,6 +476,10 @@ class Avisos:
         self.state = read_json(self.data / "state.json", {})
         doc = read_json(self.geojson_path, {})
         self.alerts = from_geojson(doc) if isinstance(doc, dict) else []
+        # Al arrancar se reescribe la capa con el formato actual (por ejemplo, tras actualizar
+        # desde una versión anterior). `checked` sigue siendo la hora de la última descarga correcta.
+        if self.state.get("updated"):
+            self.write_geojson()
 
     # -- configuración
 

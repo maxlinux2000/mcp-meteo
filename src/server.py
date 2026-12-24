@@ -105,8 +105,8 @@ def announce(port: int) -> None:
         "description": table("Avisos meteorológicos de AEMET"),
         "url": f"http://127.0.0.1:{port}/mcp",
         "web_url": f"http://127.0.0.1:{port}/",
-        "geojson_url": f"http://127.0.0.1:{port}/avisos.geojson",
     })
+    data.pop("geojson_url", None)  # clave de la v0.1.0; la capa se anuncia en `layers`
     layer = {"id": "meteo-alerts", "kind": "alerts", "url": f"http://127.0.0.1:{port}/avisos.geojson",
              "title": table("Avisos meteorológicos"), "refresh_s": 60}
     others = [x for x in data.get("layers", []) if isinstance(x, dict) and x.get("id") != layer["id"]]
