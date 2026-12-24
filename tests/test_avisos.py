@@ -138,6 +138,20 @@ class CapTests(unittest.TestCase):
                          "Próximo: empieza mañana a las 00:30 (dentro de 8 h) y termina mañana a las 10:00")
 
 
+class BindTests(unittest.TestCase):
+    def test_bind_does_not_resolve_names(self):
+        import socket
+        import server
+        orig = socket.getfqdn
+        socket.getfqdn = lambda *a: (_ for _ in ()).throw(AssertionError("getfqdn no debe llamarse"))
+        try:
+            srv = server.Server(("127.0.0.1", 0), server.Handler)
+            self.assertEqual(srv.server_name, "127.0.0.1")
+            srv.server_close()
+        finally:
+            socket.getfqdn = orig
+
+
 class CoverageTests(unittest.TestCase):
     INSIDE = {
         "Madrid": (40.42, -3.70), "Barcelona": (41.39, 2.17), "Sevilla": (37.39, -5.99), "Bilbao": (43.26, -2.93),

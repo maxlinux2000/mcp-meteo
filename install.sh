@@ -10,4 +10,4 @@ if [ -z "$PY" ]; then
   echo "Python 3.9+ not found / No se encuentra Python 3.9 o posterior" >&2
   exit 1
 fi
-exec "$PY" install.py "$@"
+exec "$PY" -X utf8 install.py "$@"

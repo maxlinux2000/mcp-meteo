@@ -32,7 +32,7 @@ from urllib.parse import urljoin, urlparse
 
 from i18n import t
 
-VERSION = "0.2.3"
+VERSION = "0.2.5"
 USER_AGENT = f"mcp-meteo/{VERSION} (+https://github.com/maxlinux2000/mcp-meteo)"
 FEED_BASE = "https://www.aemet.es/documentos_d/eltiempo/prediccion/avisos/rss/"
 AEMET_WEB = "https://www.aemet.es/es/eltiempo/prediccion/avisos"

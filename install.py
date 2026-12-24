@@ -31,6 +31,15 @@ COPY_FILES = ["start-mcp-meteo.sh", "start-mcp-meteo.bat", "requirements.txt", "
               "install.py", "install.sh", "install.ps1"]
 
 
+def _utf8_output() -> None:
+    """La consola de Windows usa cp1252 y no puede escribir ▶, 🧠 ni →. Se fuerza UTF-8."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def say(text: str, **values) -> None:
     print(t(text, None, **values), flush=True)
 
@@ -139,6 +148,7 @@ def main() -> int:
     parser.add_argument("--service", action="store_true", help="create a systemd user service (without KASAII)")
     parser.add_argument("--uninstall", action="store_true")
     args = parser.parse_args()
+    _utf8_output()
     target = Path(args.target).expanduser() if args.target else default_target()
 
     try:

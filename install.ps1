@@ -6,7 +6,7 @@ Set-Location $PSScriptRoot
 $py = $env:KASAII_PYTHON
 if (-not $py) { $cmd = Get-Command python -ErrorAction SilentlyContinue; if ($cmd) { $py = $cmd.Source } }
 if (-not $py) { Write-Error "Python 3.9+ not found / No se encuentra Python 3.9 o posterior"; exit 1 }
-$a = @("install.py", "-y")
+$a = @("-X", "utf8", "install.py", "-y")
 if ($Target) { $a += @("--home", $Target) }
 if ($Service) { $a += "--service" } else { $a += "--no-service" }
 if ($Uninstall) { $a += "--uninstall" }

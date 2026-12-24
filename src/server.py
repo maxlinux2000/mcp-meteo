@@ -17,6 +17,7 @@ import os
 import secrets
 import signal
 import socket
+import socketserver
 import sys
 import threading
 import urllib.request
@@ -137,6 +138,12 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     # En Windows SO_REUSEADDR deja abrir un puerto ocupado.
     allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        # HTTPServer.server_bind llama a socket.getfqdn("127.0.0.1"), una consulta DNS
+        # inversa que en macOS puede tardar muchos segundos y retrasar el arranque.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def open_server() -> Server:

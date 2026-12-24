@@ -40,10 +40,15 @@ class ServerTest(unittest.TestCase):
         cls.proc = subprocess.Popen([sys.executable, "-X", "utf8", str(ROOT / "src" / "server.py")], env=env,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         mcp_json = Path(cls.tmp) / "mcp.json"
-        for _ in range(100):
-            if mcp_json.exists():
-                break
+        start = time.monotonic()
+        while not mcp_json.exists() and cls.proc.poll() is None and time.monotonic() - start < 25:
             time.sleep(0.1)
+        if not mcp_json.exists():  # muestra por qué no arrancó
+            if cls.proc.poll() is None:
+                cls.proc.kill()
+            out = cls.proc.communicate()[0].decode("utf-8", "replace")
+            raise AssertionError(f"el servidor no escribió mcp.json en 25 s (código {cls.proc.returncode}):\n{out}")
+        cls.startup_s = time.monotonic() - start
         cls.info = json.loads(mcp_json.read_text(encoding="utf-8"))
         cls.base = cls.info["url"].rsplit("/mcp", 1)[0]
         env_file = (Path(cls.tmp) / "mcp-meteo.env").read_text(encoding="utf-8")
@@ -60,6 +65,9 @@ class ServerTest(unittest.TestCase):
     def rpc(self, method, params=None, headers=None, mid=1):
         return request(self.base + "/mcp", {"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}},
                        {**self.auth, **(headers or {})})
+
+    def test_0_fast_startup(self):
+        self.assertLess(self.startup_s, 5, "KASAII solo espera 25 s; el arranque debe ser casi inmediato")
 
     def test_1_mcp_json(self):
         self.assertEqual(self.info["name"], "meteo")
