@@ -120,6 +120,35 @@ class CapTests(unittest.TestCase):
         self.assertIn("ARANCIONE · Piogge", avisos.describe(a, "it", active=True))
 
 
+class CoverageTests(unittest.TestCase):
+    INSIDE = {
+        "Madrid": (40.42, -3.70), "Barcelona": (41.39, 2.17), "Sevilla": (37.39, -5.99), "Bilbao": (43.26, -2.93),
+        "Santiago": (42.88, -8.54), "Vigo": (42.24, -8.72), "A Coruña": (43.36, -8.41), "Oviedo": (43.36, -5.85),
+        "León": (42.60, -5.57), "Santander": (43.46, -3.80), "Donostia": (43.32, -1.98), "Pamplona": (42.81, -1.64),
+        "Zaragoza": (41.65, -0.88), "Huesca": (42.14, -0.41), "Girona": (41.98, 2.82), "Lleida": (41.61, 0.62),
+        "Valencia": (39.47, -0.38), "Alicante": (38.35, -0.48), "Murcia": (37.98, -1.13), "Almería": (36.84, -2.46),
+        "Granada": (37.18, -3.60), "Málaga": (36.72, -4.42), "Cádiz": (36.53, -6.29), "Huelva": (37.26, -6.94),
+        "Badajoz": (38.88, -6.97), "Cáceres": (39.47, -6.37), "Salamanca": (40.97, -5.66), "Palma": (39.57, 2.65),
+        "Las Palmas": (28.12, -15.43), "Santa Cruz": (28.46, -16.25), "Ceuta": (35.89, -5.32), "Melilla": (35.29, -2.94),
+    }
+    OUTSIDE = {
+        "Lisboa": (38.72, -9.14), "Porto": (41.15, -8.61), "Bragança": (41.81, -6.76), "Elvas": (38.88, -7.16),
+        "Faro": (37.02, -7.93), "Toulouse": (43.60, 1.44), "Perpignan": (42.70, 2.90), "Andorra": (42.51, 1.52),
+        "Bayonne": (43.49, -1.47), "Hendaye": (43.36, -1.77), "Gibraltar": (36.14, -5.35), "Tánger": (35.77, -5.80),
+    }
+
+    def test_spain_inside_neighbours_outside(self):
+        for name, (lat, lon) in self.INSIDE.items():
+            self.assertTrue(avisos.in_coverage(avisos.COVERAGE_AE, lat, lon), name)
+        for name, (lat, lon) in self.OUTSIDE.items():
+            self.assertFalse(avisos.in_coverage(avisos.COVERAGE_AE, lat, lon), name)
+
+    def test_only_whole_spain_declares_coverage(self):
+        self.assertEqual(avisos.coverage_for(["AE"]), avisos.COVERAGE_AE)
+        self.assertIsNone(avisos.coverage_for(["AC77"]))
+        self.assertFalse(avisos.in_coverage(None, 40.42, -3.70))
+
+
 class StateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -147,6 +176,20 @@ class StateTests(unittest.TestCase):
         self.assertEqual(len(av.query(hours=48, min_level="orange")), 1)
         self.assertEqual(len(av.query(hours=48, area="coruna")), 1)  # sin acentos ni mayúsculas
         self.assertEqual(len(av.query(lat=38.05, lon=-0.75)), 1)
+        # Formato de capa de MCP-Maps
+        self.assertEqual(doc["checked"], av.state["updated"])
+        self.assertEqual(doc["coverage"], avisos.COVERAGE_AE)
+        self.assertEqual(doc["max_age_min"], 60)
+        self.assertIn("attribution", doc)
+        p = doc["features"][0]["properties"]
+        self.assertEqual((p["level"], p["phenomenon_name"], p["source"]), ("naranja", "Lluvias", "AEMET"))
+        self.assertEqual(p["areas"], ["Litoral sur de Alicante"])
+        self.assertTrue(p["title"] and p["measure"])
+        av.save_settings({"max_age_min": 90, "channels": ["AC77"]})
+        doc = json.loads((self.home / "data" / "avisos.geojson").read_text(encoding="utf-8"))
+        self.assertEqual(doc["max_age_min"], 90)
+        self.assertNotIn("coverage", doc)                         # comunidades sueltas: sin cobertura
+        av.save_settings({"channels": ["AE"]})
         again = avisos.Avisos(self.home)                          # se recarga del GeoJSON
         self.assertEqual(len(again.query(hours=48)), 2)
 

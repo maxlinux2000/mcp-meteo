@@ -81,12 +81,13 @@ L'AEMET publie ses textes en espagnol et en anglais : en français et en italien
 
 ### Couche pour Cartes
 
-Chaque téléchargement réécrit `data/avisos.geojson` (écriture atomique). C'est une `FeatureCollection` avec un `MultiPolygon` par alerte, en coordonnées `[lon, lat]` (WGS 84). Chaque alerte comporte `level` (`amarillo`, `naranja`, `rojo`), `level_rank` (1 à 3), `phenomenon`, `area`, `onset`, `expires`, `headline` et les textes en espagnol et en anglais. La collection indique l'heure du téléchargement dans `updated`.
+Si MCP-Maps est installé, il dessine les alertes sur sa carte sans aucun réglage : mcp-meteo annonce la couche `meteo-alerts` (type `alerts`) dans la clé `layers` de son `mcp.json`, et MCP-Maps la lit toutes les minutes. L'outil `warnings_at` de MCP-Maps l'utilise aussi.
 
-Un autre serveur peut la lire de deux façons :
+La couche est `data/avisos.geojson`, également servie sur `/avisos.geojson` (depuis cet ordinateur uniquement). C'est une `FeatureCollection` avec un `MultiPolygon` par alerte, en coordonnées `[lon, lat]` (WGS 84), avec `level`, `title`, `phenomenon_name`, `areas`, `onset`, `expires` et `measure`. Au niveau supérieur, elle contient :
 
-- depuis le fichier, `~/IA/MCP/meteo/data/avisos.geojson` ;
-- par HTTP, à l'adresse `geojson_url` de `mcp.json` (depuis cet ordinateur uniquement).
+- `checked` : heure du dernier téléchargement réussi. S'il est ancien, personne ne doit affirmer « aucune alerte ».
+- `max_age_min` : minutes après lesquelles les données sont périmées.
+- `coverage` : rectangles de la zone surveillée. Ils restent volontairement à l'intérieur du territoire : près d'une frontière, la réponse est « je ne peux pas le confirmer ». Avec des communautés choisies une à une, aucune couverture n'est déclarée.
 
 ## Prérequis
 

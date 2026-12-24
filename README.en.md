@@ -79,12 +79,13 @@ Source: AEMET
 
 ### Layer for Maps
 
-Each download rewrites `data/avisos.geojson` (atomic write). It is a `FeatureCollection` with one `MultiPolygon` per warning, in `[lon, lat]` coordinates (WGS 84). Each warning has `level` (`amarillo`, `naranja`, `rojo`), `level_rank` (1 to 3), `phenomenon`, `area`, `onset`, `expires`, `headline` and the Spanish and English texts. The collection gives the download time in `updated`.
+If MCP-Maps is installed, it draws the warnings on its map with no setup: mcp-meteo announces the `meteo-alerts` layer (kind `alerts`) in the `layers` key of its `mcp.json`, and MCP-Maps reads it every minute. MCP-Maps' `warnings_at` tool uses it too.
 
-Another server can read it in two ways:
+The layer is `data/avisos.geojson`, also served at `/avisos.geojson` (from this computer only). It is a `FeatureCollection` with one `MultiPolygon` per warning, in `[lon, lat]` coordinates (WGS 84), with `level`, `title`, `phenomenon_name`, `areas`, `onset`, `expires` and `measure`. At the top level it has:
 
-- from the file, at `~/IA/MCP/meteo/data/avisos.geojson`;
-- over HTTP, at the `geojson_url` address in `mcp.json` (from this computer only).
+- `checked`: time of the last successful download. If it is old, nobody should claim "no warnings".
+- `max_age_min`: minutes after which data counts as outdated.
+- `coverage`: boxes of the monitored area. They stay inside the territory on purpose, so near a border the answer is "I cannot confirm". With individual regions selected, no coverage is declared.
 
 ## Requirements
 

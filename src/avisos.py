@@ -31,7 +31,7 @@ from urllib.parse import urljoin, urlparse
 
 from i18n import t
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 USER_AGENT = f"mcp-meteo/{VERSION} (+https://github.com/maxlinux2000/mcp-meteo)"
 FEED_BASE = "https://www.aemet.es/documentos_d/eltiempo/prediccion/avisos/rss/"
 AEMET_WEB = "https://www.aemet.es/es/eltiempo/prediccion/avisos"
@@ -328,13 +328,57 @@ def alert_contains(alert: dict, lat: float, lon: float) -> bool:
     return any(point_in_ring(lon, lat, ring) for ring in alert["polygons"])
 
 
-def to_geojson(alerts: list[dict], updated: str | None) -> dict:
+# Zonas que vigila el canal de toda España, como cajas [oeste, sur, este, norte].
+# Las cajas quedan DENTRO del territorio a propósito: cerca de Portugal, Francia,
+# Andorra, Gibraltar o Marruecos no se cubre todo, para no afirmar nunca «sin
+# avisos» en un punto de otro país. Un punto fuera de las cajas recibe «no puedo
+# confirmarlo», que es la respuesta segura.
+COVERAGE_AE = [
+    [-6.1, 37.4, -0.9, 42.5],     # centro peninsular
+    [-7.0, 38.0, -6.1, 39.5],     # Extremadura oeste
+    [-6.8, 39.5, -6.1, 40.8],     # Cáceres y Salamanca oeste
+    [-9.3, 42.2, -8.0, 43.8],     # Galicia oeste
+    [-8.0, 42.2, -4.5, 43.6],     # Galicia este, Asturias, León
+    [-4.5, 42.5, -1.8, 43.6],     # Cantabria, País Vasco, norte de Burgos
+    [-1.8, 42.3, -0.8, 42.85],    # Navarra
+    [-0.8, 42.3, 0.6, 42.6],      # Pirineo aragonés
+    [-1.8, 40.5, 3.1, 42.3],      # Aragón y Cataluña
+    [-0.9, 37.6, 0.3, 40.5],      # Comunitat Valenciana y Murcia este
+    [-6.0, 36.2, -0.9, 37.4],     # Andalucía sur y Almería
+    [-6.4, 36.3, -6.0, 37.4],     # Cádiz
+    [-7.3, 37.15, -6.0, 37.6],    # Huelva
+    [1.1, 38.6, 4.4, 40.1],       # Illes Balears
+    [-18.2, 27.6, -13.3, 29.5],   # Canarias
+    [-5.4, 35.86, -5.27, 35.93],  # Ceuta
+    [-2.98, 35.26, -2.92, 35.32],  # Melilla
+]
+
+
+def coverage_for(channels: list[str]) -> list[list[float]] | None:
+    """Cobertura del canal elegido. Con comunidades sueltas no se declara: así nunca se dice «sin avisos»."""
+    return COVERAGE_AE if channels == ["AE"] else None
+
+
+def in_coverage(boxes: list[list[float]] | None, lat: float, lon: float) -> bool:
+    return bool(boxes) and any(w <= lon <= e and s <= lat <= n for w, s, e, n in boxes)
+
+
+def to_geojson(alerts: list[dict], checked: str | None, max_age_min: int = 60,
+               coverage: list[list[float]] | None = None) -> dict:
+    """Capa con el formato de MCP-Maps (kind «alerts»). Los campos de más se conservan para recargarla."""
     features = []
     for a in alerts:
         es = a["text"].get("es", {})
         props = {k: a[k] for k in ("id", "zone", "level", "phenomenon", "onset", "expires", "sent", "probability", "coastal")}
         props.update({
             "level_rank": LEVELS[a["level"]],
+            "title": es.get("headline", ""),
+            "phenomenon_name": PHENOMENA.get(a["phenomenon"], a["phenomenon"]),
+            "areas": [es["area"]] if es.get("area") else [],
+            "measure": es.get("parameter", ""),
+            "description": es.get("instruction", ""),
+            "source": "AEMET",
+            # Campos propios de mcp-meteo
             "area": es.get("area", ""),
             "headline": es.get("headline", ""),
             "parameter": es.get("parameter", ""),
@@ -348,13 +392,20 @@ def to_geojson(alerts: list[dict], updated: str | None) -> dict:
             "properties": props,
             "geometry": {"type": "MultiPolygon", "coordinates": [[ring] for ring in a["polygons"]]},
         })
-    return {
+    sent = [a["sent"] for a in alerts if parse_time(a["sent"])]
+    doc = {
         "type": "FeatureCollection",
-        "updated": updated,
         "source": "AEMET",
         "attribution": "© AEMET. Agencia Estatal de Meteorología",
+        "updated": max(sent, key=parse_time) if sent else checked,
+        "max_age_min": max_age_min,
         "features": features,
     }
+    if checked:
+        doc["checked"] = checked
+    if coverage:
+        doc["coverage"] = coverage
+    return doc
 
 
 def from_geojson(doc: dict) -> list[dict]:
@@ -463,6 +514,15 @@ class Avisos:
             cfg["channels"] = values["channels"]
         self.config = self._clean(cfg)
         write_atomic(self.data / "config.json", json.dumps(self.config, ensure_ascii=False, indent=2))
+        if self.state.get("updated"):  # max_age_min y coverage al día sin esperar a la descarga
+            self.write_geojson()
+
+    def coverage(self) -> list[list[float]] | None:
+        return coverage_for(self.config["channels"])
+
+    def write_geojson(self) -> None:
+        doc = to_geojson(self.alerts, self.state.get("updated"), self.config["max_age_min"], self.coverage())
+        write_atomic(self.geojson_path, json.dumps(doc, ensure_ascii=False))
 
     def _save_state(self) -> None:
         write_atomic(self.data / "state.json", json.dumps(self.state, ensure_ascii=False, indent=2))
@@ -499,9 +559,9 @@ class Avisos:
             parsed = [a for a in (parse_cap(c) for c in caps) if a]
             alerts = current_alerts(parsed, now)
             stamp = now.isoformat(timespec="seconds")
-            write_atomic(self.geojson_path, json.dumps(to_geojson(alerts, stamp), ensure_ascii=False))
             self.alerts = alerts
             self.state.update({"updated": stamp, "error": "", "messages": len(caps)})
+            self.write_geojson()
             print(f"[mcp-meteo] {len(alerts)} avisos activos ({len(caps)} mensajes CAP)", flush=True)
             return len(alerts)
         except Exception as exc:  # se conserva el fichero anterior

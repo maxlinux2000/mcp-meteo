@@ -79,12 +79,13 @@ Fuente: AEMET
 
 ### Capa para Mapas
 
-Cada descarga reescribe `data/avisos.geojson` (escritura atómica). Es un `FeatureCollection` con un `MultiPolygon` por aviso, en coordenadas `[lon, lat]` (WGS 84). Cada aviso lleva `level` (`amarillo`, `naranja`, `rojo`), `level_rank` (1 a 3), `phenomenon`, `area`, `onset`, `expires`, `headline` y los textos en español e inglés. La colección indica en `updated` la hora de la descarga.
+Si MCP-Maps está instalado, dibuja los avisos en su mapa sin configurar nada: mcp-meteo anuncia la capa `meteo-alerts` (tipo `alerts`) en la clave `layers` de su `mcp.json`, y MCP-Maps la lee cada minuto. La herramienta `warnings_at` de MCP-Maps también la usa.
 
-Otro servidor puede leerlo de dos formas:
+La capa es `data/avisos.geojson`, que también se sirve en `/avisos.geojson` (solo desde este equipo). Es un `FeatureCollection` con un `MultiPolygon` por aviso, en coordenadas `[lon, lat]` (WGS 84), con `level`, `title`, `phenomenon_name`, `areas`, `onset`, `expires` y `measure`. En el nivel superior lleva:
 
-- del fichero, en `~/IA/MCP/meteo/data/avisos.geojson`;
-- por HTTP, en la dirección `geojson_url` de `mcp.json` (solo desde este equipo).
+- `checked`: hora de la última descarga correcta. Si es antigua, nadie debe afirmar «sin avisos».
+- `max_age_min`: minutos tras los que los datos se consideran anticuados.
+- `coverage`: cajas de la zona vigilada. Quedan dentro del territorio a propósito, así que cerca de una frontera la respuesta es «no puedo confirmarlo». Con comunidades sueltas no se declara cobertura.
 
 ## Requisitos
 

@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from avisos import (  # noqa: E402
     AEMET_WEB, CHANNELS, LEVEL_LABELS, VERSION, Avisos, UserError, describe, fmt_time,
-    phenomenon_label, text_lang, write_atomic,
+    in_coverage, phenomenon_label, text_lang, write_atomic,
 )
 from i18n import LANGS, lang_from_headers, norm, number, t, table  # noqa: E402
 
@@ -107,6 +107,10 @@ def announce(port: int) -> None:
         "web_url": f"http://127.0.0.1:{port}/",
         "geojson_url": f"http://127.0.0.1:{port}/avisos.geojson",
     })
+    layer = {"id": "meteo-alerts", "kind": "alerts", "url": f"http://127.0.0.1:{port}/avisos.geojson",
+             "title": table("Avisos meteorológicos"), "refresh_s": 60}
+    others = [x for x in data.get("layers", []) if isinstance(x, dict) and x.get("id") != layer["id"]]
+    data["layers"] = [layer] + others
     data.setdefault("icon", "🌦️")
     data.setdefault("enabled", True)
     if TOKEN:
@@ -265,8 +269,14 @@ def call_tool(name: str, args: dict, lang: str) -> str:
         lat, lon = as_float(args, "lat"), as_float(args, "lon")
         hours = as_int(args, "hours", None) or AV.config["hours"]
         alerts = AV.query(hours=hours, lat=lat, lon=lon)
-        empty = t("Ningún aviso cubre el punto ({lat}; {lon}) en las próximas {h} horas.", lang,
-                  lat=number(lat, lang, 4), lon=number(lon, lang, 4), h=hours)
+        boxes = AV.coverage()
+        if boxes is None:
+            empty = t("Solo se vigilan algunas comunidades: no puedo confirmar que no haya avisos en este punto.", lang)
+        elif not in_coverage(boxes, lat, lon):
+            empty = t("Este punto está fuera de la zona vigilada o cerca de una frontera: no puedo confirmar si hay avisos.", lang)
+        else:
+            empty = t("Ningún aviso cubre el punto ({lat}; {lon}) en las próximas {h} horas.", lang,
+                      lat=number(lat, lang, 4), lon=number(lon, lang, 4), h=hours)
         return alerts_text(alerts, lang, 1, empty)
     if name == "meteo_update":
         n = AV.fetch()

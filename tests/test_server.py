@@ -66,6 +66,10 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.info["auth"], {"type": "bearer", "token_env": "MCP_METEO_TOKEN"})
         self.assertEqual(self.info["display_name"]["it"], "Meteo")
         self.assertTrue(self.info["web_url"].endswith("/"))
+        layer = self.info["layers"][0]
+        self.assertEqual((layer["id"], layer["kind"], layer["refresh_s"]), ("meteo-alerts", "alerts", 60))
+        self.assertEqual(layer["url"], self.base + "/avisos.geojson")
+        self.assertEqual(layer["title"]["fr"], "Alertes météo")
 
     def test_2_mcp_protocol(self):
         code, _ = request(self.base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})
@@ -81,6 +85,8 @@ class ServerTest(unittest.TestCase):
         _, reply = self.rpc("tools/call", {"name": "meteo_alerts", "arguments": {}}, {"X-Kasaii-Lang": "fr"})
         text = reply["result"]["content"][0]["text"]
         self.assertIn("je ne peux pas confirmer", text)  # sin datos nunca dice «no hay avisos»
+        _, reply = self.rpc("tools/call", {"name": "meteo_alerts_at_point", "arguments": {"lat": 38.72, "lon": -9.14}})
+        self.assertIn("no puedo confirmar", reply["result"]["content"][0]["text"])  # Lisboa
         _, reply = self.rpc("tools/call", {"name": "meteo_alerts_at_point", "arguments": {"lat": "x"}})
         self.assertTrue(reply["result"]["isError"])
         _, reply = self.rpc("nada")
