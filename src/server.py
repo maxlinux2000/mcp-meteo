@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from avisos import (  # noqa: E402
     AEMET_WEB, CHANNELS, LEVEL_LABELS, VERSION, Avisos, UserError, describe, fmt_time,
-    in_coverage, phenomenon_label, text_lang, write_atomic,
+    in_coverage, phenomenon_label, status_text, text_lang, write_atomic,
 )
 from i18n import LANGS, lang_from_headers, norm, number, t, table  # noqa: E402
 
@@ -184,9 +184,11 @@ def paginate(blocks: list[str], page: int, lang: str) -> str:
     return out
 
 
-def alerts_text(alerts: list[dict], lang: str, page: int, empty: str) -> str:
+def alerts_text(alerts: list[dict], lang: str, page: int, empty: str, note: str = "") -> str:
     now = datetime.now(timezone.utc)
-    head = [freshness(lang)]
+    head = [t("Ahora: {fecha}.", lang, fecha=local_time(now)) + " " + freshness(lang)]
+    if note:
+        head.append(note)
     if AV.state.get("error"):
         head.append(t("Último error al descargar: {error}", lang, error=AV.state["error"]))
     if not alerts:
@@ -196,7 +198,7 @@ def alerts_text(alerts: list[dict], lang: str, page: int, empty: str) -> str:
             head.append(empty)
         return "\n".join(head + [t("Fuente: AEMET", lang)])
     head.append(t("Avisos: {n}", lang, n=len(alerts)))
-    blocks = [describe(a, lang, AV.is_active_now(a, now)) for a in alerts]
+    blocks = [describe(a, lang, now) for a in alerts]
     body = paginate(blocks, page, lang)
     return "\n".join(head) + "\n\n" + body + "\n\n" + t("Fuente: AEMET", lang)
 
@@ -207,13 +209,14 @@ TOOLS = [
     {
         "name": "meteo_alerts",
         "description": ("Official AEMET severe-weather warnings (yellow, orange, red) for Spain, active now or "
-                        "starting within the next hours. Filter by area name (municipality zone, province, "
-                        "island, region) and minimum level. Always reports how fresh the data is: if it says "
-                        "the data may be outdated, do not tell the user there are no warnings."),
+                        "starting within the next hours. Filter by warning zone, island, province or region name, "
+                        "and minimum level. AEMET zones are districts, not municipalities: for a town or city, "
+                        "prefer meteo_alerts_at_point with real coordinates. Only state that there are no "
+                        "warnings if the answer says so explicitly."),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "area": {"type": "string", "description": "Part of the zone, province or region name, e.g. 'Alicante', 'Pirineo', 'Mallorca'. Empty = all."},
+                "area": {"type": "string", "description": "Island, province, region or AEMET zone name, e.g. 'Tenerife', 'Alicante', 'Pirineo', 'Mallorca'. Empty = all."},
                 "min_level": {"type": "string", "enum": ["yellow", "orange", "red"], "description": "Minimum level. Default yellow."},
                 "hours": {"type": "integer", "minimum": 1, "maximum": 168, "description": "Look-ahead window in hours. Default 48."},
                 "page": {"type": "integer", "minimum": 1, "description": "Result page, when the answer says there are more."},
@@ -223,7 +226,8 @@ TOOLS = [
     {
         "name": "meteo_alerts_at_point",
         "description": ("AEMET warnings whose official polygon contains a point (latitude, longitude in WGS84). "
-                        "Use coordinates from a map or geocoding tool. Same freshness rule as meteo_alerts."),
+                        "Best tool for a town, city or address. Take the coordinates from a map or geocoding "
+                        "tool; never estimate them from memory. Same freshness rule as meteo_alerts."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -261,10 +265,24 @@ def as_float(args: dict, key: str) -> float:
 
 def call_tool(name: str, args: dict, lang: str) -> str:
     if name == "meteo_alerts":
-        alerts = AV.query(hours=as_int(args, "hours", None), area=str(args.get("area") or ""),
-                          min_level=str(args.get("min_level") or ""))
+        area = str(args.get("area") or "").strip()
+        opts = {"hours": as_int(args, "hours", None), "min_level": str(args.get("min_level") or "")}
+        alerts, note = AV.query(area=area, **opts), ""
+        if area and not alerts:
+            alerts = AV.query(area=area, fuzzy=True, **opts)
+            if alerts:
+                note = t("Coincidencia aproximada con «{area}»: comprueba que las zonas son las que buscas.", lang, area=area)
+        if area and not alerts:
+            # Nunca «no hay avisos»: puede que el nombre no sea el de ninguna zona de AEMET.
+            empty = t("Ningún aviso coincide con «{area}». Las zonas de AEMET son comarcas, islas, provincias y comunidades, no municipios: para un municipio usa meteo_alerts_at_point con sus coordenadas.",  # noqa: E501
+                      lang, area=area)
+            zones = sorted({f"{t(LEVEL_LABELS[a['level']], lang)} · {(a['text'].get('es') or {}).get('area', a['zone'])}"
+                            for a in AV.query(**opts)})
+            if zones:
+                empty += "\n" + t("Zonas con avisos: {lista}", lang, lista="; ".join(zones[:25]))
+            return alerts_text([], lang, 1, empty)
         return alerts_text(alerts, lang, as_int(args, "page", 1),
-                           t("No hay avisos activos con esos criterios.", lang))
+                           t("No hay avisos activos con esos criterios.", lang), note)
     if name == "meteo_alerts_at_point":
         lat, lon = as_float(args, "lat"), as_float(args, "lon")
         hours = as_int(args, "hours", None) or AV.config["hours"]
@@ -333,6 +351,7 @@ def panel_state(lang: str) -> dict:
             "parameter": txt.get("parameter", ""), "probability": a["probability"],
             "onset": fmt_time(a["onset"]), "expires": fmt_time(a["expires"]),
             "active": AV.is_active_now(a, now),
+            "status": status_text(a, lang, now),
             "web": txt.get("web") or AEMET_WEB,
         })
     return {

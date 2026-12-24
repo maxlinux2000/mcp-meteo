@@ -117,7 +117,25 @@ class CapTests(unittest.TestCase):
         a = avisos.parse_cap(cap())
         self.assertIn("NARANJA · Lluvias · Litoral sur de Alicante", avisos.describe(a, "es"))
         self.assertIn("ORANGE · Rain", avisos.describe(a, "en"))
-        self.assertIn("ARANCIONE · Piogge", avisos.describe(a, "it", active=True))
+        self.assertIn("ARANCIONE · Piogge", avisos.describe(a, "it"))
+
+    def test_status_is_precomputed(self):
+        madrid = timezone(timedelta(hours=1))
+        now = datetime(2026, 12, 24, 17, 51, tzinfo=madrid)
+        def status(onset, expires, lang="es"):
+            a = {"onset": onset, "expires": expires}
+            return avisos.status_text(a, lang, now)
+        self.assertEqual(status("2026-12-24T12:00:00+01:00", "2026-12-24T23:59:00+01:00"),
+                         "En vigor hasta hoy a las 23:59")
+        self.assertEqual(status("2026-12-25T06:00:00+01:00", "2026-12-25T14:59:00+01:00"),
+                         "Próximo: empieza mañana a las 06:00 (dentro de 12 h) y termina mañana a las 14:59")
+        self.assertEqual(status("2026-12-24T18:20:00+01:00", "2026-12-26T11:59:00+01:00"),
+                         "Próximo: empieza hoy a las 18:20 (dentro de 29 min) y termina el 26/12 a las 11:59")
+        self.assertEqual(status("2026-12-27T06:00:00+01:00", "2026-12-27T20:00:00+01:00", "en"),
+                         "Upcoming: starts on 27/12 at 06:00 (in 3 days) and ends on 27/12 at 20:00")
+        # Canarias: hora local del aviso (una hora menos que en Madrid)
+        self.assertEqual(status("2026-12-25T00:30:00+00:00", "2026-12-25T10:00:00+00:00"),
+                         "Próximo: empieza mañana a las 00:30 (dentro de 8 h) y termina mañana a las 10:00")
 
 
 class CoverageTests(unittest.TestCase):
@@ -157,7 +175,10 @@ class StateTests(unittest.TestCase):
         tar = tar_of({"1.xml": cap("A1"), "2.xml": cap("B1", level="amarillo", code="VI;Vientos",
                                                          zone="711501", area="Costa de A Coruña",
                                                          polygon="43.1,-8.9 43.4,-8.9 43.4,-8.2 43.1,-8.2", onset=20, expires=30),
-                      "3.xml": cap("C1", minor=True)})
+                      "3.xml": cap("C1", minor=True),
+                      "4.xml": cap("T1", level="amarillo", code="CO;Costeros", zone="653803C",
+                                   area="Costa - Este, sur y oeste de Tenerife",
+                                   polygon="28.0,-16.9 28.5,-16.9 28.5,-16.1 28.0,-16.1", onset=13, expires=24)})
         avisos.download = lambda url, timeout=30: RSS if url.endswith(".xml") and "rss" in url else tar
 
     def tearDown(self):
@@ -167,12 +188,12 @@ class StateTests(unittest.TestCase):
     def test_fetch_query_and_reload(self):
         av = avisos.Avisos(self.home)
         self.assertTrue(av.is_stale())
-        self.assertEqual(av.fetch(), 2)
+        self.assertEqual(av.fetch(), 3)
         self.assertFalse(av.is_stale())
         doc = json.loads((self.home / "data" / "avisos.geojson").read_text(encoding="utf-8"))
         self.assertEqual(doc["features"][0]["geometry"]["type"], "MultiPolygon")
         self.assertEqual(len(av.query(hours=12)), 1)              # el amarillo empieza dentro de 20 h
-        self.assertEqual(len(av.query(hours=48)), 2)
+        self.assertEqual(len(av.query(hours=48)), 3)
         self.assertEqual(len(av.query(hours=48, min_level="orange")), 1)
         self.assertEqual(len(av.query(hours=48, area="coruna")), 1)  # sin acentos ni mayúsculas
         self.assertEqual(len(av.query(lat=38.05, lon=-0.75)), 1)
@@ -191,7 +212,7 @@ class StateTests(unittest.TestCase):
         self.assertNotIn("coverage", doc)                         # comunidades sueltas: sin cobertura
         av.save_settings({"channels": ["AE"]})
         again = avisos.Avisos(self.home)                          # se recarga del GeoJSON
-        self.assertEqual(len(again.query(hours=48)), 2)
+        self.assertEqual(len(again.query(hours=48)), 3)
 
     def test_upgrade_rewrites_old_layer(self):
         av = avisos.Avisos(self.home)
@@ -206,6 +227,37 @@ class StateTests(unittest.TestCase):
         self.assertEqual(doc["checked"], av.state["updated"])
         self.assertEqual(doc["coverage"], avisos.COVERAGE_AE)
 
+    def test_area_names(self):
+        av = avisos.Avisos(self.home)
+        av.fetch()
+        ids = lambda **kw: sorted(a["id"] for a in av.query(hours=48, **kw))
+        self.assertEqual(ids(area="Santa Cruz de Tenerife"), ["T1"])   # provincia deducida de la isla
+        self.assertEqual(ids(area="tenerife"), ["T1"])
+        self.assertEqual(ids(area="Las Palmas"), [])
+        self.assertEqual(ids(area="Alicante"), ["A1"])                 # provincia por código INE
+        self.assertEqual(ids(area="Comunitat Valenciana"), ["A1"])     # comunidad
+        self.assertEqual(ids(area="Galicia"), ["B1"])
+        self.assertEqual(ids(area="Puerto de la Cruz, Tenerife"), [])
+        self.assertEqual(ids(area="Puerto de la Cruz, Tenerife", fuzzy=True), ["T1"])
+        self.assertEqual(ids(area="Santa Costa", fuzzy=True), [])      # solo palabras vacías
+
+    def test_unknown_place_never_says_none(self):
+        import server
+        server.AV = avisos.Avisos(self.home)
+        server.AV.fetch()
+        text = server.call_tool("meteo_alerts", {"area": "Benidorm"}, "es")
+        self.assertNotIn("No hay avisos activos", text)
+        self.assertIn("Ningún aviso coincide con «Benidorm»", text)
+        self.assertIn("Amarillo · Costa - Este, sur y oeste de Tenerife", text)
+        text = server.call_tool("meteo_alerts", {"area": "Santa Cruz de Tenerife"}, "es")
+        self.assertIn("AMARILLO · Costeros · Costa - Este, sur y oeste de Tenerife", text)
+        text = server.call_tool("meteo_alerts", {"area": "Puerto de la Cruz (Tenerife)"}, "es")
+        self.assertIn("Coincidencia aproximada", text)
+        self.assertTrue(text.startswith("Ahora: "))
+        state = server.panel_state("it")                          # lo que dibuja el panel
+        self.assertEqual(len(state["alerts"]), 3)
+        self.assertTrue(all(a["status"].startswith(("In vigore", "Prossima")) for a in state["alerts"]))
+
     def test_failed_fetch_keeps_data(self):
         av = avisos.Avisos(self.home)
         av.fetch()
@@ -215,7 +267,7 @@ class StateTests(unittest.TestCase):
         avisos.download = boom
         with self.assertRaises(avisos.UserError):
             av.fetch()
-        self.assertEqual(len(av.alerts), 2)
+        self.assertEqual(len(av.alerts), 3)
         self.assertIn("sin red", av.state["error"])
 
     def test_settings_limits(self):

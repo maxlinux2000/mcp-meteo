@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "id": "meteo",
-  "version": "0.2.1",
+  "version": "0.2.3",
   "name": {
     "es": "Meteo",
     "en": "Meteo",

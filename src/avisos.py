@@ -19,6 +19,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import ssl
 import tarfile
 import threading
@@ -31,7 +32,7 @@ from urllib.parse import urljoin, urlparse
 
 from i18n import t
 
-VERSION = "0.2.1"
+VERSION = "0.2.3"
 USER_AGENT = f"mcp-meteo/{VERSION} (+https://github.com/maxlinux2000/mcp-meteo)"
 FEED_BASE = "https://www.aemet.es/documentos_d/eltiempo/prediccion/avisos/rss/"
 AEMET_WEB = "https://www.aemet.es/es/eltiempo/prediccion/avisos"
@@ -63,6 +64,30 @@ CHANNELS = [
     ("AC79", "Melilla"),
 ]
 CHANNEL_NAMES = dict(CHANNELS)
+
+# Códigos INE de provincia: las zonas de aviso peninsulares se codifican CCPPZZ
+# (comunidad, provincia, zona). En Canarias el código no es el de provincia, así
+# que allí la provincia se deduce del nombre de la isla.
+PROVINCES = {
+    "01": "Araba Álava", "02": "Albacete", "03": "Alicante Alacant", "04": "Almería", "05": "Ávila",
+    "06": "Badajoz", "07": "Illes Balears Baleares", "08": "Barcelona", "09": "Burgos", "10": "Cáceres",
+    "11": "Cádiz", "12": "Castellón Castelló", "13": "Ciudad Real", "14": "Córdoba", "15": "A Coruña La Coruña",
+    "16": "Cuenca", "17": "Girona Gerona", "18": "Granada", "19": "Guadalajara", "20": "Gipuzkoa Guipúzcoa",
+    "21": "Huelva", "22": "Huesca", "23": "Jaén", "24": "León", "25": "Lleida Lérida", "26": "La Rioja",
+    "27": "Lugo", "28": "Madrid", "29": "Málaga", "30": "Murcia", "31": "Navarra Nafarroa", "32": "Ourense Orense",
+    "33": "Asturias", "34": "Palencia", "36": "Pontevedra", "37": "Salamanca", "39": "Cantabria",
+    "40": "Segovia", "41": "Sevilla", "42": "Soria", "43": "Tarragona", "44": "Teruel", "45": "Toledo",
+    "46": "Valencia València", "47": "Valladolid", "48": "Bizkaia Vizcaya", "49": "Zamora", "50": "Zaragoza",
+    "51": "Ceuta", "52": "Melilla",
+}
+CANARY_PROVINCES = {
+    "Santa Cruz de Tenerife": ("tenerife", "la palma", "gomera", "hierro"),
+    "Las Palmas": ("gran canaria", "lanzarote", "fuerteventura", "graciosa"),
+}
+# Palabras que no sirven para la búsqueda aproximada por palabras sueltas.
+STOPWORDS = {"santa", "sant", "santo", "norte", "sur", "este", "oeste", "costa", "litoral", "interior", "zona",
+             "zonas", "provincia", "comunidad", "region", "isla", "islas", "ciudad", "municipio", "pueblo",
+             "del", "las", "los", "de", "la", "el", "y"}
 
 LEVELS = {"amarillo": 1, "naranja": 2, "rojo": 3}
 SEVERITY_LEVEL = {"moderate": "amarillo", "severe": "naranja", "extreme": "rojo"}
@@ -444,15 +469,51 @@ def phenomenon_label(alert: dict, lang: str) -> str:
     return t(PHENOMENA[code], lang) if code in PHENOMENA else (code or t("Aviso", lang))
 
 
-def describe(alert: dict, lang: str, active: bool = False) -> str:
+def _when(dt: datetime, tz, now: datetime, lang: str) -> str:
+    """«hoy a las 18:00», «mañana a las 06:00» o «el 27/12 a las 06:00», en la hora local del aviso."""
+    local = dt.astimezone(tz)
+    days = (local.date() - now.astimezone(tz).date()).days
+    hora = local.strftime("%H:%M")
+    if days == 0:
+        return t("hoy a las {hora}", lang, hora=hora)
+    if days == 1:
+        return t("mañana a las {hora}", lang, hora=hora)
+    return t("el {fecha} a las {hora}", lang, fecha=local.strftime("%d/%m"), hora=hora)
+
+
+def status_text(alert: dict, lang: str, now: datetime | None = None) -> str:
+    """Estado ya calculado, para que el modelo no tenga que restar fechas.
+
+    «En vigor hasta hoy a las 18:00» o
+    «Próximo: empieza mañana a las 06:00 (dentro de 12 h) y termina mañana a las 14:59».
+    """
+    now = now or datetime.now(timezone.utc)
+    onset, expires = parse_time(alert["onset"]), parse_time(alert["expires"])
+    if not expires:
+        return ""
+    tz = (onset or expires).tzinfo
+    end = _when(expires, tz, now, lang)
+    if not onset or onset <= now:
+        return t("En vigor hasta {cuando}", lang, cuando=end)
+    minutes = max(1, int((onset - now).total_seconds() // 60))
+    if minutes < 60:
+        plazo = f"{minutes} min"
+    elif minutes < 48 * 60:
+        plazo = f"{round(minutes / 60)} h"
+    else:
+        plazo = t("{n} días", lang, n=round(minutes / 1440))
+    return t("Próximo: empieza {cuando} (dentro de {plazo}) y termina {fin}", lang,
+             cuando=_when(onset, tz, now, lang), plazo=plazo, fin=end)
+
+
+def describe(alert: dict, lang: str, now: datetime | None = None) -> str:
     """Un aviso en tres líneas cortas, para el modelo."""
     txt = alert["text"].get(text_lang(lang)) or alert["text"].get("es") or {}
     area = (alert["text"].get("es") or txt).get("area", alert["zone"])
-    when = t("De {inicio} a {fin}", lang, inicio=fmt_time(alert["onset"]), fin=fmt_time(alert["expires"]))
     lines = [
         f"{t(LEVEL_LABELS[alert['level']], lang).upper()} · {phenomenon_label(alert, lang)} · {area}"
         + (f" ({t('costa', lang)})" if alert["coastal"] else ""),
-        when + (f" · {t('en vigor', lang)}" if active else ""),
+        status_text(alert, lang, now),
     ]
     extra = [x for x in (txt.get("parameter"), alert["probability"] and t("probabilidad {p}", lang, p=alert["probability"])) if x]
     if extra:
@@ -600,11 +661,20 @@ class Avisos:
     # -- consultas
 
     def query(self, *, hours: int | None = None, area: str = "", min_level: str = "",
-              lat: float | None = None, lon: float | None = None, now: datetime | None = None) -> list[dict]:
+              lat: float | None = None, lon: float | None = None, now: datetime | None = None,
+              fuzzy: bool = False) -> list[dict]:
+        """Avisos vigentes o que empiezan dentro de `hours`.
+
+        `area` busca en la zona, la isla, la provincia y la comunidad. Con `fuzzy`,
+        basta con que coincida una palabra significativa (por ejemplo, «Tenerife»).
+        """
         now = now or datetime.now(timezone.utc)
         limit = now + timedelta(hours=hours or self.config["hours"])
         rank = LEVELS.get(LEVEL_ALIASES.get((min_level or "").strip().lower(), ""), 1)
-        needle = fold(area)
+        needle = fold(area).strip()
+        words = [w for w in re.findall(r"[a-z0-9]+", needle) if len(w) >= 4 and w not in STOPWORDS]
+        if fuzzy and not words:
+            return []
         out = []
         for a in self.alerts:
             expires, onset = parse_time(a["expires"]), parse_time(a["onset"])
@@ -612,9 +682,10 @@ class Avisos:
                 continue
             if LEVELS[a["level"]] < rank:
                 continue
-            if needle and needle not in fold(" ".join(
-                    [a["zone"]] + [x.get("area", "") + " " + x.get("headline", "") for x in a["text"].values()])):
-                continue
+            if needle:
+                hay = place_text(a)
+                if (fuzzy and not any(re.search(rf"\b{w}\b", hay) for w in words)) or (not fuzzy and needle not in hay):
+                    continue
             if lat is not None and lon is not None and not alert_contains(a, lat, lon):
                 continue
             out.append(a)
@@ -623,6 +694,19 @@ class Avisos:
     def is_active_now(self, alert: dict, now: datetime | None = None) -> bool:
         onset = parse_time(alert["onset"])
         return not onset or onset <= (now or datetime.now(timezone.utc))
+
+
+def place_text(alert: dict) -> str:
+    """Todo lo que nombra el lugar de un aviso: zona, titular, isla, provincia y comunidad."""
+    names = [alert["zone"]] + [x.get("area", "") + " " + x.get("headline", "") for x in alert["text"].values()]
+    zone = alert["zone"]
+    names.append(CHANNEL_NAMES.get(f"AC{zone[:2]}", ""))
+    if zone[:2] == "65":
+        area = fold(" ".join(names))
+        names += [prov for prov, islands in CANARY_PROVINCES.items() if any(i in area for i in islands)]
+    elif zone[:2] != "64":
+        names.append(PROVINCES.get(zone[2:4], ""))
+    return fold(" ".join(names))
 
 
 def fold(text: str) -> str:

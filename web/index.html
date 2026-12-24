@@ -215,7 +215,7 @@ function renderAlerts() {
 }
 
 function article(a) {
-  const when = t("De {inicio} a {fin}", { inicio: a.onset, fin: a.expires }) + (a.active ? " · " + t("en vigor") : "");
+  const when = a.status || t("De {inicio} a {fin}", { inicio: a.onset, fin: a.expires });
   const detail = [a.parameter, a.probability && t("probabilidad {p}", { p: a.probability })].filter(Boolean).join(" · ");
   const foot = el("p", { class: "soft" }, when);
   if (embedded) {
@@ -230,7 +230,7 @@ function article(a) {
 }
 
 function addToChat(a) {
-  const text = [a.headline, a.phenomenon + " · " + a.area, t("De {inicio} a {fin}", { inicio: a.onset, fin: a.expires }), a.parameter, a.instruction, t("Fuente: AEMET")].filter(Boolean).join("\n");
+  const text = [a.headline, a.phenomenon + " · " + a.area, t("De {inicio} a {fin}", { inicio: a.onset, fin: a.expires }), a.status, a.parameter, a.instruction, t("Fuente: AEMET")].filter(Boolean).join("\n");
   window.parent.postMessage({ type: "kasaii:add-to-chat", cite: ("[AEMET] " + a.level_label + " · " + a.area).slice(0, 300), text: text.slice(0, 20000) }, "*");
   msg(t("Añadido al chat"));
 }
