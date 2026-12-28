@@ -87,6 +87,25 @@ The layer is `data/avisos.geojson`, also served at `/avisos.geojson` (from this 
 - `max_age_min`: minutes after which data counts as outdated.
 - `coverage`: boxes of the monitored area. They stay inside the territory on purpose, so near a border the answer is "I cannot confirm". With individual regions selected, no coverage is declared.
 
+### Stable layer fields
+
+Other programs read `/avisos.geojson` directly (MCP-Maps, RadioChat). These fields do not change without notice, and a test checks them:
+
+| Where | Field | Value |
+| --- | --- | --- |
+| top | `checked` | ISO 8601 time, with offset, of the last successful download. Missing until the first download. |
+| top | `max_age_min` | Minutes after `checked` beyond which "no warnings" cannot be claimed. |
+| top | `coverage` | Monitored boxes `[west, south, east, north]`. Missing if only some regions are monitored: then "no warnings" can never be claimed. |
+| top | `features` | One item per warning. |
+| warning | `level` | `amarillo`, `naranja` or `rojo`. |
+| warning | `phenomenon` / `phenomenon_name` | AEMET code (`CO`, `TO`, `VI`…) and its Spanish name. |
+| warning | `area` / `zone` | AEMET zone name and code. |
+| warning | `coastal` | `true` for coastal zones (code ending in `C`). |
+| warning | `onset` / `expires` | ISO 8601 with offset. |
+| geometry | `MultiPolygon` | `[lon, lat]` coordinates. |
+
+AEMET coastal zones are sea only: a coastal town usually falls just outside. `meteo_alerts_at_point` treats a point within 5 km of a coastal zone with a warning as affected, and says so in the answer.
+
 ## Requirements
 
 - Linux, macOS or Windows, with Python 3.9 or later.

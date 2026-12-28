@@ -87,6 +87,25 @@ La capa es `data/avisos.geojson`, que también se sirve en `/avisos.geojson` (so
 - `max_age_min`: minutos tras los que los datos se consideran anticuados.
 - `coverage`: cajas de la zona vigilada. Quedan dentro del territorio a propósito, así que cerca de una frontera la respuesta es «no puedo confirmarlo». Con comunidades sueltas no se declara cobertura.
 
+### Campos estables de la capa
+
+Otros programas leen `/avisos.geojson` directamente (MCP-Maps, RadioChat). Estos campos no cambian sin aviso, y una prueba comprueba que están:
+
+| Dónde | Campo | Valor |
+| --- | --- | --- |
+| arriba | `checked` | Hora ISO 8601, con desfase, de la última descarga correcta. Falta hasta la primera descarga. |
+| arriba | `max_age_min` | Minutos tras `checked` pasados los cuales no se puede afirmar «sin avisos». |
+| arriba | `coverage` | Cajas `[oeste, sur, este, norte]` vigiladas. Falta si solo se vigilan algunas comunidades: entonces nunca se puede afirmar «sin avisos». |
+| arriba | `features` | Un elemento por aviso. |
+| aviso | `level` | `amarillo`, `naranja` o `rojo`. |
+| aviso | `phenomenon` / `phenomenon_name` | Código de AEMET (`CO`, `TO`, `VI`…) y su nombre en español. |
+| aviso | `area` / `zone` | Nombre y código de la zona de AEMET. |
+| aviso | `coastal` | `true` en las zonas costeras (código terminado en `C`). |
+| aviso | `onset` / `expires` | ISO 8601 con desfase. |
+| geometría | `MultiPolygon` | Coordenadas `[lon, lat]`. |
+
+Las zonas costeras de AEMET son solo de mar: una población de la costa suele quedar justo fuera. `meteo_alerts_at_point` da por afectado un punto a menos de 5 km de una zona costera con aviso, y lo dice en la respuesta.
+
 ## Requisitos
 
 - Linux, macOS o Windows, con Python 3.9 o posterior.

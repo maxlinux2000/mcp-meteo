@@ -154,6 +154,7 @@ class BindTests(unittest.TestCase):
 
 class CoverageTests(unittest.TestCase):
     INSIDE = {
+        "Roses": (42.262, 3.175), "Figueres": (42.267, 2.961), "Cadaqués": (42.289, 3.278), "Espot": (42.577, 1.088), "Vielha": (42.702, 0.796), "Baqueira": (42.699, 0.934),
         "Madrid": (40.42, -3.70), "Barcelona": (41.39, 2.17), "Sevilla": (37.39, -5.99), "Bilbao": (43.26, -2.93),
         "Santiago": (42.88, -8.54), "Vigo": (42.24, -8.72), "A Coruña": (43.36, -8.41), "Oviedo": (43.36, -5.85),
         "León": (42.60, -5.57), "Santander": (43.46, -3.80), "Donostia": (43.32, -1.98), "Pamplona": (42.81, -1.64),
@@ -164,9 +165,12 @@ class CoverageTests(unittest.TestCase):
         "Las Palmas": (28.12, -15.43), "Santa Cruz": (28.46, -16.25), "Ceuta": (35.89, -5.32), "Melilla": (35.29, -2.94),
     }
     OUTSIDE = {
-        "Lisboa": (38.72, -9.14), "Porto": (41.15, -8.61), "Bragança": (41.81, -6.76), "Elvas": (38.88, -7.16),
+        "Lisboa": (38.72, -9.14), "Barrancos": (38.13, -6.977), "Le Perthus": (42.463, 2.863), "Banyuls": (42.483, 3.129),
+        "Bourg-Madame": (42.434, 1.944), "Campo Maior": (39.013, -7.07),
+        "Porto": (41.15, -8.61), "Bragança": (41.81, -6.76), "Elvas": (38.88, -7.16),
         "Faro": (37.02, -7.93), "Toulouse": (43.60, 1.44), "Perpignan": (42.70, 2.90), "Andorra": (42.51, 1.52),
         "Bayonne": (43.49, -1.47), "Hendaye": (43.36, -1.77), "Gibraltar": (36.14, -5.35), "Tánger": (35.77, -5.80),
+        "Fnideq": (35.85, -5.36), "Beni Ensar": (35.26, -2.93), "Farhana": (35.285, -2.96),
     }
 
     def test_spain_inside_neighbours_outside(self):
@@ -179,6 +183,43 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(avisos.coverage_for(["AE"]), avisos.COVERAGE_AE)
         self.assertIsNone(avisos.coverage_for(["AC77"]))
         self.assertFalse(avisos.in_coverage(None, 40.42, -3.70))
+
+
+# Polígonos reales de AEMET (mensajes CAP de 2026): las zonas costeras son solo de mar.
+COSTA_AMPURDAN = ("41.82,3.08 41.83,3.09 41.85,3.15 41.89,3.2 41.97,3.23 42.0,3.2 42.05,3.2 42.06,3.21 42.12,3.17 "
+                  "42.13,3.13 42.17,3.11 42.22,3.12 42.26,3.16 42.23,3.22 42.25,3.28 42.28,3.28 42.32,3.31 42.34,3.27 "
+                  "42.34,3.24 42.36,3.16 42.41,3.16 42.44,3.18 42.43,3.25 42.44,3.71 42.41,3.75 42.35,3.77 42.29,3.77 "
+                  "42.22,3.75 42.16,3.72 42.09,3.67 41.94,3.68 41.88,3.67 41.82,3.64 41.72,3.58 41.66,3.52 41.61,3.46 41.82,3.08")
+
+
+class CoastalTests(unittest.TestCase):
+    def setUp(self):
+        self.alert = avisos.parse_cap(cap("CA", level="amarillo", code="CO;Costeros", zone="691703C",
+                                          area="Costa - Ampurdán", polygon=COSTA_AMPURDAN))
+
+    def test_beach_is_near_not_inside(self):
+        for name, (lat, lon) in {"Roses": (42.262, 3.175), "Cadaqués": (42.289, 3.278), "L'Escala": (42.125, 3.135)}.items():
+            self.assertFalse(avisos.alert_contains(self.alert, lat, lon), name)
+            hit, near = avisos.match_point(self.alert, lat, lon)
+            self.assertTrue(hit, name)
+            self.assertLess(near, 2, name)
+        self.assertEqual(avisos.match_point(self.alert, 42.267, 2.961), (False, None))  # Figueres, 14 km
+
+    def test_only_coastal_zones_use_proximity(self):
+        land = dict(self.alert, coastal=False)
+        self.assertEqual(avisos.match_point(land, 42.262, 3.175), (False, None))
+
+    def test_near_is_said_in_the_answer(self):
+        a = dict(self.alert, near_km=0.9)
+        self.assertIn("no está dentro de esta zona costera, sino a 0,9 km", avisos.describe(a, "es"))
+
+    def test_empty_coastal_parameter_uses_description(self):
+        xml = cap("CB", level="amarillo", code="CO;Costeros", zone="691703C").replace(
+            b"P1;Precipitaci\xc3\xb3n acumulada en una hora;40 mm", b"CO;Costeros;").replace(
+            b"<description>Precipitaci\xc3\xb3n acumulada en una hora: 40 mm.</description>",
+            b"<description>Viento del norte de 50 a 60 km/h (fuerza 7) con olas de 2 a 3 m.</description>")
+        a = avisos.parse_cap(xml)
+        self.assertEqual(a["text"]["es"]["parameter"], "Viento del norte de 50 a 60 km/h (fuerza 7) con olas de 2 a 3 m")
 
 
 class StateTests(unittest.TestCase):
@@ -271,6 +312,32 @@ class StateTests(unittest.TestCase):
         state = server.panel_state("it")                          # lo que dibuja el panel
         self.assertEqual(len(state["alerts"]), 3)
         self.assertTrue(all(a["status"].startswith(("In vigore", "Prossima")) for a in state["alerts"]))
+
+    def test_layer_contract_for_readers(self):
+        """Campos estables que leen otros programas (MCP-Maps, RadioChat). No cambiar sin avisar."""
+        av = avisos.Avisos(self.home)
+        av.fetch()
+        doc = json.loads((self.home / "data" / "avisos.geojson").read_text(encoding="utf-8"))
+        self.assertEqual(doc["type"], "FeatureCollection")
+        for key in ("checked", "max_age_min", "coverage", "features"):
+            self.assertIn(key, doc)
+        self.assertIsNotNone(avisos.parse_time(doc["checked"]).tzinfo)
+        for box in doc["coverage"]:
+            w, s_, e, n = box
+            self.assertTrue(w < e and s_ < n)
+        for f in doc["features"]:
+            p = f["properties"]
+            for key in ("level", "phenomenon", "phenomenon_name", "area", "zone", "coastal", "onset", "expires"):
+                self.assertIn(key, p)
+            self.assertIn(p["level"], ("amarillo", "naranja", "rojo"))
+            self.assertRegex(p["phenomenon"], r"^[A-Z]{2}$")
+            self.assertIsInstance(p["coastal"], bool)
+            self.assertEqual(p["coastal"], p["zone"].endswith("C"))
+            for key in ("onset", "expires"):
+                self.assertIsNotNone(avisos.parse_time(p[key]).tzinfo)
+            self.assertEqual(f["geometry"]["type"], "MultiPolygon")
+            lon, lat = f["geometry"]["coordinates"][0][0][0]
+            self.assertTrue(-19 < lon < 5 and 27 < lat < 44)  # [lon, lat], no al revés
 
     def test_failed_fetch_keeps_data(self):
         av = avisos.Avisos(self.home)

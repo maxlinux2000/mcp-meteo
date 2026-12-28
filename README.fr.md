@@ -89,6 +89,25 @@ La couche est `data/avisos.geojson`, également servie sur `/avisos.geojson` (de
 - `max_age_min` : minutes après lesquelles les données sont périmées.
 - `coverage` : rectangles de la zone surveillée. Ils restent volontairement à l'intérieur du territoire : près d'une frontière, la réponse est « je ne peux pas le confirmer ». Avec des communautés choisies une à une, aucune couverture n'est déclarée.
 
+### Champs stables de la couche
+
+D'autres programmes lisent `/avisos.geojson` directement (MCP-Maps, RadioChat). Ces champs ne changent pas sans préavis, et un test les vérifie :
+
+| Où | Champ | Valeur |
+| --- | --- | --- |
+| en haut | `checked` | Heure ISO 8601, avec décalage, du dernier téléchargement réussi. Absent jusqu'au premier téléchargement. |
+| en haut | `max_age_min` | Minutes après `checked` au-delà desquelles on ne peut plus affirmer « aucune alerte ». |
+| en haut | `coverage` | Rectangles surveillés `[ouest, sud, est, nord]`. Absent si seules certaines communautés sont surveillées : on ne peut alors jamais affirmer « aucune alerte ». |
+| en haut | `features` | Un élément par alerte. |
+| alerte | `level` | `amarillo`, `naranja` ou `rojo`. |
+| alerte | `phenomenon` / `phenomenon_name` | Code de l'AEMET (`CO`, `TO`, `VI`…) et son nom en espagnol. |
+| alerte | `area` / `zone` | Nom et code de la zone de l'AEMET. |
+| alerte | `coastal` | `true` pour les zones côtières (code terminé par `C`). |
+| alerte | `onset` / `expires` | ISO 8601 avec décalage. |
+| géométrie | `MultiPolygon` | Coordonnées `[lon, lat]`. |
+
+Les zones côtières de l'AEMET ne couvrent que la mer : une ville côtière tombe souvent juste à l'extérieur. `meteo_alerts_at_point` considère comme concerné un point à moins de 5 km d'une zone côtière en alerte, et le précise dans la réponse.
+
 ## Prérequis
 
 - Linux, macOS ou Windows, avec Python 3.9 ou ultérieur.

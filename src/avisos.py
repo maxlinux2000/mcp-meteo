@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import re
 import ssl
@@ -30,9 +31,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
-from i18n import t
+from i18n import number, t
 
-VERSION = "0.2.5"
+VERSION = "0.3.0"
 USER_AGENT = f"mcp-meteo/{VERSION} (+https://github.com/maxlinux2000/mcp-meteo)"
 FEED_BASE = "https://www.aemet.es/documentos_d/eltiempo/prediccion/avisos/rss/"
 AEMET_WEB = "https://www.aemet.es/es/eltiempo/prediccion/avisos"
@@ -103,7 +104,7 @@ PHENOMENA = {
     "PR": "Lluvias", "NE": "Nevadas", "VI": "Vientos", "TO": "Tormentas",
     "AT": "Temperaturas máximas", "BT": "Temperaturas mínimas", "CO": "Costeros",
     "VS": "Polvo en suspensión", "AL": "Aludes", "GA": "Galernas",
-    "RI": "Rissagues", "NI": "Nieblas", "DH": "Deshielos",
+    "RI": "Rissagas", "NI": "Nieblas", "DH": "Deshielos",
 }
 
 DEFAULT_CONFIG = {
@@ -254,7 +255,10 @@ def _info_text(info) -> dict[str, str]:
         "event": _txt(info, "event"),
         "description": _txt(info, "description"),
         "instruction": _txt(info, "instruction"),
-        "parameter": f"{parts[1]}: {parts[2]}" if len(parts) >= 3 else detail,
+        # Los costeros llegan como «CO;Costeros;», sin valor: entonces vale la descripción
+        # («Viento del norte … olas de 2 a 3 m»).
+        "parameter": (f"{parts[1]}: {parts[2]}" if len(parts) >= 3 and parts[2].strip()
+                      else _txt(info, "description").rstrip(".") or detail),
         "area": _txt(info.find(CAP_NS + "area"), "areaDesc") if info.find(CAP_NS + "area") is not None else "",
         "web": _txt(info, "web"),
     }
@@ -353,6 +357,38 @@ def alert_contains(alert: dict, lat: float, lon: float) -> bool:
     return any(point_in_ring(lon, lat, ring) for ring in alert["polygons"])
 
 
+# Los polígonos costeros de AEMET son solo de mar, y su borde con tierra es una línea
+# simplificada (0,01°). Quien está en la playa puede quedar fuera por poco, así que un
+# aviso costero también afecta a los puntos a menos de esta distancia de su zona.
+COASTAL_NEAR_KM = 5.0
+
+
+def distance_km(alert: dict, lat: float, lon: float) -> float:
+    """Distancia aproximada (km) del punto al borde más cercano de la zona del aviso."""
+    kx, ky = 111.32 * math.cos(math.radians(lat)), 110.57
+    best = math.inf
+    for ring in alert["polygons"]:
+        for (x1, y1), (x2, y2) in zip(ring, ring[1:]):
+            ax, ay = (x1 - lon) * kx, (y1 - lat) * ky
+            bx, by = (x2 - lon) * kx, (y2 - lat) * ky
+            dx, dy = bx - ax, by - ay
+            seg = dx * dx + dy * dy
+            u = 0.0 if seg == 0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / seg))
+            best = min(best, math.hypot(ax + u * dx, ay + u * dy))
+    return best
+
+
+def match_point(alert: dict, lat: float, lon: float) -> tuple[bool, float | None]:
+    """(¿afecta?, km a la zona si no está dentro). Solo los costeros admiten cercanía."""
+    if alert_contains(alert, lat, lon):
+        return True, None
+    if alert["coastal"]:
+        d = distance_km(alert, lat, lon)
+        if d <= COASTAL_NEAR_KM:
+            return True, round(d, 1)
+    return False, None
+
+
 # Zonas que vigila el canal de toda España, como cajas [oeste, sur, este, norte].
 # Las cajas quedan DENTRO del territorio a propósito: cerca de Portugal, Francia,
 # Andorra, Gibraltar o Marruecos no se cubre todo, para no afirmar nunca «sin
@@ -360,13 +396,19 @@ def alert_contains(alert: dict, lat: float, lon: float) -> bool:
 # confirmarlo», que es la respuesta segura.
 COVERAGE_AE = [
     [-6.1, 37.4, -0.9, 42.5],     # centro peninsular
-    [-7.0, 38.0, -6.1, 39.5],     # Extremadura oeste
-    [-6.8, 39.5, -6.1, 40.8],     # Cáceres y Salamanca oeste
+    [-6.92, 38.0, -6.1, 39.5],    # Extremadura oeste
+    [-7.0, 38.75, -6.92, 38.93],  # Badajoz
+    [-6.75, 39.5, -6.1, 40.8],    # Cáceres y Salamanca oeste
     [-9.3, 42.2, -8.0, 43.8],     # Galicia oeste
     [-8.0, 42.2, -4.5, 43.6],     # Galicia este, Asturias, León
-    [-4.5, 42.5, -1.8, 43.6],     # Cantabria, País Vasco, norte de Burgos
+    [-4.5, 42.5, -1.83, 43.6],    # Cantabria, País Vasco, norte de Burgos (sin llegar al Bidasoa)
     [-1.8, 42.3, -0.8, 42.85],    # Navarra
     [-0.8, 42.3, 0.6, 42.6],      # Pirineo aragonés
+    [0.6, 42.3, 1.35, 42.6],      # Pirineo de Lleida
+    [0.74, 42.6, 0.98, 42.76],    # Val d'Aran
+    [1.35, 42.3, 1.95, 42.36],    # Alt Urgell y Cerdanya, sin llegar a Andorra
+    [2.76, 42.3, 3.35, 42.39],    # Alt Empordà
+    [3.1, 41.6, 3.35, 42.3],      # Costa Brava
     [-1.8, 40.5, 3.1, 42.3],      # Aragón y Cataluña
     [-0.9, 37.6, 0.3, 40.5],      # Comunitat Valenciana y Murcia este
     [-6.0, 36.2, -0.9, 37.4],     # Andalucía sur y Almería
@@ -374,8 +416,8 @@ COVERAGE_AE = [
     [-7.3, 37.15, -6.0, 37.6],    # Huelva
     [1.1, 38.6, 4.4, 40.1],       # Illes Balears
     [-18.2, 27.6, -13.3, 29.5],   # Canarias
-    [-5.4, 35.86, -5.27, 35.93],  # Ceuta
-    [-2.98, 35.26, -2.92, 35.32],  # Melilla
+    [-5.35, 35.875, -5.28, 35.915],  # Ceuta
+    [-2.945, 35.286, -2.925, 35.30],  # Melilla
 ]
 
 
@@ -515,6 +557,9 @@ def describe(alert: dict, lang: str, now: datetime | None = None) -> str:
         + (f" ({t('costa', lang)})" if alert["coastal"] else ""),
         status_text(alert, lang, now),
     ]
+    if alert.get("near_km") is not None:
+        lines.append(t("El punto no está dentro de esta zona costera, sino a {km} km: si está en la costa, le afecta.",
+                       lang, km=number(alert["near_km"], lang)))
     extra = [x for x in (txt.get("parameter"), alert["probability"] and t("probabilidad {p}", lang, p=alert["probability"])) if x]
     if extra:
         lines.append(" · ".join(extra))
@@ -686,8 +731,12 @@ class Avisos:
                 hay = place_text(a)
                 if (fuzzy and not any(re.search(rf"\b{w}\b", hay) for w in words)) or (not fuzzy and needle not in hay):
                     continue
-            if lat is not None and lon is not None and not alert_contains(a, lat, lon):
-                continue
+            if lat is not None and lon is not None:
+                hit, near = match_point(a, lat, lon)
+                if not hit:
+                    continue
+                if near is not None:
+                    a = dict(a, near_km=near)
             out.append(a)
         return out
 

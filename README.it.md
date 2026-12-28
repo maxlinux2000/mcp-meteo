@@ -89,6 +89,25 @@ Il livello è `data/avisos.geojson`, servito anche su `/avisos.geojson` (solo da
 - `max_age_min`: minuti dopo i quali i dati sono superati.
 - `coverage`: riquadri della zona sorvegliata. Restano apposta dentro il territorio, quindi vicino a un confine la risposta è «non posso confermarlo». Con singole comunità scelte non si dichiara copertura.
 
+### Campi stabili del livello
+
+Altri programmi leggono `/avisos.geojson` direttamente (MCP-Maps, RadioChat). Questi campi non cambiano senza preavviso, e un test li verifica:
+
+| Dove | Campo | Valore |
+| --- | --- | --- |
+| in alto | `checked` | Ora ISO 8601, con fuso, dell'ultimo scaricamento riuscito. Manca fino al primo scaricamento. |
+| in alto | `max_age_min` | Minuti dopo `checked` oltre i quali non si può affermare «nessuna allerta». |
+| in alto | `coverage` | Riquadri sorvegliati `[ovest, sud, est, nord]`. Manca se si sorvegliano solo alcune comunità: allora non si può mai affermare «nessuna allerta». |
+| in alto | `features` | Un elemento per allerta. |
+| allerta | `level` | `amarillo`, `naranja` o `rojo`. |
+| allerta | `phenomenon` / `phenomenon_name` | Codice AEMET (`CO`, `TO`, `VI`…) e il suo nome in spagnolo. |
+| allerta | `area` / `zone` | Nome e codice della zona AEMET. |
+| allerta | `coastal` | `true` per le zone costiere (codice che termina con `C`). |
+| allerta | `onset` / `expires` | ISO 8601 con fuso. |
+| geometria | `MultiPolygon` | Coordinate `[lon, lat]`. |
+
+Le zone costiere dell'AEMET sono solo di mare: un paese costiero di solito resta appena fuori. `meteo_alerts_at_point` considera interessato un punto a meno di 5 km da una zona costiera in allerta, e lo dice nella risposta.
+
 ## Requisiti
 
 - Linux, macOS o Windows, con Python 3.9 o successivo.
