@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 maxlinux2000
-"""Avisos meteorológicos de AEMET: descarga, lectura CAP y consultas.
+"""Avisos meteorológicos: AEMET para España y MeteoAlarm para el resto de Europa.
 
 Flujo:
-1. Se descarga el canal RSS de AEMET (España o una comunidad).
-2. Su primer elemento enlaza un .tar.gz con todos los avisos activos; si no
-   está, se descargan los mensajes CAP sueltos que enlaza el canal.
-3. Cada mensaje CAP (XML) se convierte en un aviso con su nivel, fenómeno,
-   vigencia y polígonos.
-4. Se descartan los avisos verdes, los caducados y los sustituidos por un
-   Update, y el resultado se guarda en data/avisos.geojson (escritura atómica).
+1. Por cada fuente de las zonas elegidas se descarga su canal: el de AEMET (un .tar.gz con
+   todos los mensajes CAP de España) o el canal Atom de MeteoAlarm de cada país.
+2. Cada aviso queda con su nivel, fenómeno, vigencia y, si los trae, sus polígonos.
+3. Se descartan los avisos verdes, los caducados y los sustituidos por un Update. Los de
+   AEMET se filtran por las provincias elegidas.
+4. Se escriben, de forma atómica:
+   - data/avisos.geojson: avisos con polígono (la capa que leen MCP-Maps y RadioChat);
+   - data/marcadores.geojson: avisos sin polígono, como un punto en el centro de su región;
+   - data/alerts.json: todos los avisos, para recargarlos al arrancar.
 
-Todas las consultas leen lo que hay en memoria: no hay red en las herramientas,
-salvo en meteo_update.
+Las consultas leen lo que hay en memoria: no hay red en las herramientas, salvo en meteo_update.
 """
 from __future__ import annotations
 
@@ -31,60 +32,19 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
-from i18n import number, t
+import areas
+from areas import fold
+from i18n import LANGS, number, t
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 USER_AGENT = f"mcp-meteo/{VERSION} (+https://github.com/maxlinux2000/mcp-meteo)"
 FEED_BASE = "https://www.aemet.es/documentos_d/eltiempo/prediccion/avisos/rss/"
 AEMET_WEB = "https://www.aemet.es/es/eltiempo/prediccion/avisos"
 CAP_NS = "{urn:oasis:names:tc:emergency:cap:1.2}"
 MAX_DOWNLOAD = 30 * 1024 * 1024
 MAX_SINGLE_FILES = 400
+COVERAGE_AE = areas.COVERAGE_ES  # nombre anterior, para herramientas y pruebas
 
-# Ámbitos de los canales de AEMET. "AE" es España entera; "ACxx", una comunidad.
-CHANNELS = [
-    ("AE", "España"),
-    ("AC61", "Andalucía"),
-    ("AC62", "Aragón"),
-    ("AC63", "Asturias"),
-    ("AC64", "Illes Balears"),
-    ("AC65", "Canarias"),
-    ("AC66", "Cantabria"),
-    ("AC67", "Castilla y León"),
-    ("AC68", "Castilla-La Mancha"),
-    ("AC69", "Cataluña"),
-    ("AC70", "Extremadura"),
-    ("AC71", "Galicia"),
-    ("AC72", "Comunidad de Madrid"),
-    ("AC73", "Región de Murcia"),
-    ("AC74", "Navarra"),
-    ("AC75", "País Vasco"),
-    ("AC76", "La Rioja"),
-    ("AC77", "Comunitat Valenciana"),
-    ("AC78", "Ceuta"),
-    ("AC79", "Melilla"),
-]
-CHANNEL_NAMES = dict(CHANNELS)
-
-# Códigos INE de provincia: las zonas de aviso peninsulares se codifican CCPPZZ
-# (comunidad, provincia, zona). En Canarias el código no es el de provincia, así
-# que allí la provincia se deduce del nombre de la isla.
-PROVINCES = {
-    "01": "Araba Álava", "02": "Albacete", "03": "Alicante Alacant", "04": "Almería", "05": "Ávila",
-    "06": "Badajoz", "07": "Illes Balears Baleares", "08": "Barcelona", "09": "Burgos", "10": "Cáceres",
-    "11": "Cádiz", "12": "Castellón Castelló", "13": "Ciudad Real", "14": "Córdoba", "15": "A Coruña La Coruña",
-    "16": "Cuenca", "17": "Girona Gerona", "18": "Granada", "19": "Guadalajara", "20": "Gipuzkoa Guipúzcoa",
-    "21": "Huelva", "22": "Huesca", "23": "Jaén", "24": "León", "25": "Lleida Lérida", "26": "La Rioja",
-    "27": "Lugo", "28": "Madrid", "29": "Málaga", "30": "Murcia", "31": "Navarra Nafarroa", "32": "Ourense Orense",
-    "33": "Asturias", "34": "Palencia", "36": "Pontevedra", "37": "Salamanca", "39": "Cantabria",
-    "40": "Segovia", "41": "Sevilla", "42": "Soria", "43": "Tarragona", "44": "Teruel", "45": "Toledo",
-    "46": "Valencia València", "47": "Valladolid", "48": "Bizkaia Vizcaya", "49": "Zamora", "50": "Zaragoza",
-    "51": "Ceuta", "52": "Melilla",
-}
-CANARY_PROVINCES = {
-    "Santa Cruz de Tenerife": ("tenerife", "la palma", "gomera", "hierro"),
-    "Las Palmas": ("gran canaria", "lanzarote", "fuerteventura", "graciosa"),
-}
 # Palabras que no sirven para la búsqueda aproximada por palabras sueltas.
 STOPWORDS = {"santa", "sant", "santo", "norte", "sur", "este", "oeste", "costa", "litoral", "interior", "zona",
              "zonas", "provincia", "comunidad", "region", "isla", "islas", "ciudad", "municipio", "pueblo",
@@ -93,10 +53,11 @@ STOPWORDS = {"santa", "sant", "santo", "norte", "sur", "este", "oeste", "costa",
 LEVELS = {"amarillo": 1, "naranja": 2, "rojo": 3}
 SEVERITY_LEVEL = {"moderate": "amarillo", "severe": "naranja", "extreme": "rojo"}
 LEVEL_ALIASES = {
-    "amarillo": "amarillo", "yellow": "amarillo", "jaune": "amarillo", "giallo": "amarillo",
+    "amarillo": "amarillo", "yellow": "amarillo", "jaune": "amarillo", "giallo": "amarillo", "gelb": "amarillo",
     "naranja": "naranja", "orange": "naranja", "arancione": "naranja",
-    "rojo": "rojo", "red": "rojo", "rouge": "rojo", "rosso": "rojo",
+    "rojo": "rojo", "red": "rojo", "rouge": "rojo", "rosso": "rojo", "rot": "rojo",
 }
+LEVEL_COLORS = {"amarillo": "#f2c037", "naranja": "#f08a24", "rojo": "#d7263d"}
 
 # Nombres de nivel y de fenómeno para mostrar (se traducen con t()).
 LEVEL_LABELS = {"amarillo": "Amarillo", "naranja": "Naranja", "rojo": "Rojo"}
@@ -105,10 +66,14 @@ PHENOMENA = {
     "AT": "Temperaturas máximas", "BT": "Temperaturas mínimas", "CO": "Costeros",
     "VS": "Polvo en suspensión", "AL": "Aludes", "GA": "Galernas",
     "RI": "Rissagas", "NI": "Nieblas", "DH": "Deshielos",
+    "IF": "Incendios forestales", "IN": "Inundaciones",
 }
+SOURCE_NAMES = {"AEMET": "AEMET", "MeteoAlarm": "MeteoAlarm (EUMETNET)"}
+ATTRIBUTION = {"AEMET": "© AEMET. Agencia Estatal de Meteorología",
+               "MeteoAlarm": "MeteoAlarm (EUMETNET), CC BY 4.0"}
 
 DEFAULT_CONFIG = {
-    "channels": ["AE"],
+    "areas": [],
     "interval_min": 15,
     "max_age_min": 60,
     "hours": 48,
@@ -170,7 +135,7 @@ def download(url: str, timeout: int = 30) -> bytes:
     with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
         data = resp.read(MAX_DOWNLOAD + 1)
     if len(data) > MAX_DOWNLOAD:
-        raise UserError("La respuesta de AEMET es demasiado grande")
+        raise UserError("La respuesta del servicio de avisos es demasiado grande")
     return data
 
 
@@ -296,6 +261,7 @@ def parse_cap(xml_bytes: bytes) -> dict | None:
                 polygons.append(ring)
         zone = _named_values(area, "geocode").get("AEMET-Meteoalerta zona", "")
 
+    area_name = _txt(area, "areaDesc") if area is not None else ""
     code = _named_values(main, "eventCode").get("AEMET-Meteoalerta fenomeno", "").split(";")[0].strip()
     refs = [r.split(",")[1] for r in _txt(root, "references").split() if r.count(",") >= 2]
     onset = _txt(main, "onset") or _txt(main, "effective")
@@ -314,6 +280,11 @@ def parse_cap(xml_bytes: bytes) -> dict | None:
         "probability": params.get("AEMET-Meteoalerta probabilidad", ""),
         "text": {lang: _info_text(info) for lang, info in by_lang.items() if lang in ("es", "en")},
         "polygons": polygons,
+        "area": area_name,
+        "source": "AEMET",
+        "country": "ES",
+        "province": areas.province_of_aemet_zone(zone, area_name),
+        "marker": None,
     }
 
 
@@ -334,8 +305,11 @@ def current_alerts(alerts: list[dict], now: datetime) -> list[dict]:
         if onset and onset >= expires:
             continue
         out.append(alert)
-    out.sort(key=lambda a: (-LEVELS[a["level"]], a["onset"], a["text"].get("es", {}).get("area", "")))
-    return out
+    return sort_alerts(out)
+
+
+def sort_alerts(alerts: list[dict]) -> list[dict]:
+    return sorted(alerts, key=lambda a: (-LEVELS[a["level"]], a["onset"], a.get("country", ""), a.get("area", "")))
 
 
 # ---------------------------------------------------------------- geometría
@@ -389,66 +363,41 @@ def match_point(alert: dict, lat: float, lon: float) -> tuple[bool, float | None
     return False, None
 
 
-# Zonas que vigila el canal de toda España, como cajas [oeste, sur, este, norte].
-# Las cajas quedan DENTRO del territorio a propósito: cerca de Portugal, Francia,
-# Andorra, Gibraltar o Marruecos no se cubre todo, para no afirmar nunca «sin
-# avisos» en un punto de otro país. Un punto fuera de las cajas recibe «no puedo
-# confirmarlo», que es la respuesta segura.
-COVERAGE_AE = [
-    [-6.1, 37.4, -0.9, 42.5],     # centro peninsular
-    [-6.92, 38.0, -6.1, 39.5],    # Extremadura oeste
-    [-7.0, 38.75, -6.92, 38.93],  # Badajoz
-    [-6.75, 39.5, -6.1, 40.8],    # Cáceres y Salamanca oeste
-    [-9.3, 42.2, -8.0, 43.8],     # Galicia oeste
-    [-8.0, 42.2, -4.5, 43.6],     # Galicia este, Asturias, León
-    [-4.5, 42.5, -1.83, 43.6],    # Cantabria, País Vasco, norte de Burgos (sin llegar al Bidasoa)
-    [-1.8, 42.3, -0.8, 42.85],    # Navarra
-    [-0.8, 42.3, 0.6, 42.6],      # Pirineo aragonés
-    [0.6, 42.3, 1.35, 42.6],      # Pirineo de Lleida
-    [0.74, 42.6, 0.98, 42.76],    # Val d'Aran
-    [1.35, 42.3, 1.95, 42.36],    # Alt Urgell y Cerdanya, sin llegar a Andorra
-    [2.76, 42.3, 3.35, 42.39],    # Alt Empordà
-    [3.1, 41.6, 3.35, 42.3],      # Costa Brava
-    [-1.8, 40.5, 3.1, 42.3],      # Aragón y Cataluña
-    [-0.9, 37.6, 0.3, 40.5],      # Comunitat Valenciana y Murcia este
-    [-6.0, 36.2, -0.9, 37.4],     # Andalucía sur y Almería
-    [-6.4, 36.3, -6.0, 37.4],     # Cádiz
-    [-7.3, 37.15, -6.0, 37.6],    # Huelva
-    [1.1, 38.6, 4.4, 40.1],       # Illes Balears
-    [-18.2, 27.6, -13.3, 29.5],   # Canarias
-    [-5.35, 35.875, -5.28, 35.915],  # Ceuta
-    [-2.945, 35.286, -2.925, 35.30],  # Melilla
-]
-
-
-def coverage_for(channels: list[str]) -> list[list[float]] | None:
-    """Cobertura del canal elegido. Con comunidades sueltas no se declara: así nunca se dice «sin avisos»."""
-    return COVERAGE_AE if channels == ["AE"] else None
-
-
 def in_coverage(boxes: list[list[float]] | None, lat: float, lon: float) -> bool:
     return bool(boxes) and any(w <= lon <= e and s <= lat <= n for w, s, e, n in boxes)
 
 
+def coverage_for(area_list: list[str]) -> list[list[float]] | None:
+    """Cobertura de unas zonas (sin tener en cuenta qué fuentes han respondido)."""
+    boxes = [b for a in area_list for b in areas.coverage_boxes(a)]
+    return boxes or None
+
+
+def _sources(alerts: list[dict]) -> list[str]:
+    return sorted({a.get("source", "AEMET") for a in alerts}) or ["AEMET"]
+
+
 def to_geojson(alerts: list[dict], checked: str | None, max_age_min: int = 60,
-               coverage: list[list[float]] | None = None) -> dict:
-    """Capa con el formato de MCP-Maps (kind «alerts»). Los campos de más se conservan para recargarla."""
+               coverage: list[list[float]] | None = None, sources: list[str] | None = None) -> dict:
+    """Capa «alerts» de MCP-Maps con los avisos que tienen polígono. Los campos de más sirven para recargarla."""
     features = []
-    for a in alerts:
-        es = a["text"].get("es", {})
+    drawn = [a for a in alerts if a["polygons"]]
+    for a in drawn:
+        txt = alert_text(a, "es")
         props = {k: a[k] for k in ("id", "zone", "level", "phenomenon", "onset", "expires", "sent", "probability", "coastal")}
         props.update({
             "level_rank": LEVELS[a["level"]],
-            "title": es.get("headline", ""),
-            "phenomenon_name": PHENOMENA.get(a["phenomenon"], a["phenomenon"]),
-            "areas": [es["area"]] if es.get("area") else [],
-            "measure": es.get("parameter", ""),
-            "description": es.get("instruction", ""),
-            "source": "AEMET",
+            "title": txt.get("headline", ""),
+            "phenomenon_name": PHENOMENA.get(a["phenomenon"], a.get("phenomenon_en") or a["phenomenon"]),
+            "areas": [a["area"]] if a.get("area") else [],
+            "measure": txt.get("parameter", ""),
+            "description": txt.get("instruction", ""),
+            "source": a.get("source", "AEMET"),
+            "country": a.get("country", "ES"),
             # Campos propios de mcp-meteo
-            "area": es.get("area", ""),
-            "headline": es.get("headline", ""),
-            "parameter": es.get("parameter", ""),
+            "area": a.get("area", ""),
+            "headline": txt.get("headline", ""),
+            "parameter": txt.get("parameter", ""),
             "text": a["text"],
             "references": a["references"],
             "effective": a["effective"],
@@ -459,11 +408,12 @@ def to_geojson(alerts: list[dict], checked: str | None, max_age_min: int = 60,
             "properties": props,
             "geometry": {"type": "MultiPolygon", "coordinates": [[ring] for ring in a["polygons"]]},
         })
-    sent = [a["sent"] for a in alerts if parse_time(a["sent"])]
+    used = sources or _sources(alerts)
+    sent = [a["sent"] for a in drawn if parse_time(a["sent"])]
     doc = {
         "type": "FeatureCollection",
-        "source": "AEMET",
-        "attribution": "© AEMET. Agencia Estatal de Meteorología",
+        "source": ", ".join(used),
+        "attribution": "; ".join(ATTRIBUTION[s] for s in used if s in ATTRIBUTION),
         "updated": max(sent, key=parse_time) if sent else checked,
         "max_age_min": max_age_min,
         "features": features,
@@ -475,19 +425,47 @@ def to_geojson(alerts: list[dict], checked: str | None, max_age_min: int = 60,
     return doc
 
 
+def markers_geojson(alerts: list[dict], lang: str = "es") -> dict:
+    """Avisos sin polígono, como un punto en el centro de su región (capa «geojson» de MCP-Maps)."""
+    features = []
+    for a in alerts:
+        if a["polygons"] or not a.get("marker"):
+            continue
+        lat, lon = a["marker"]
+        label = f"{t(LEVEL_LABELS[a['level']], lang)} · {phenomenon_label(a, lang)}"
+        features.append({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [lon, lat]},
+            "properties": {
+                "title": t("Zona sin dibujar: {zona}", lang, zona=a["area"]) + f" ({country_name(a, lang)})",
+                "description": label + " · " + t("De {inicio} a {fin}", lang, inicio=fmt_time(a["onset"]),
+                                                  fin=fmt_time(a["expires"])) + " · " + t("Revisa el aviso.", lang),
+                "color": LEVEL_COLORS[a["level"]],
+                "source": SOURCE_NAMES.get(a.get("source", ""), a.get("source", "")),
+                "level": a["level"], "phenomenon": a["phenomenon"], "area": a["area"],
+                "country": a.get("country", ""), "onset": a["onset"], "expires": a["expires"],
+            },
+        })
+    return {"type": "FeatureCollection", "attribution": ATTRIBUTION["MeteoAlarm"], "features": features}
+
+
 def from_geojson(doc: dict) -> list[dict]:
+    """Avisos guardados por la versión 0.3 (solo AEMET), para no perderlos al actualizar."""
     alerts = []
     for f in doc.get("features", []):
         p = f.get("properties", {})
         try:
+            zone, area = p.get("zone", ""), p.get("area", "")
             alerts.append({
                 "id": p["id"], "sent": p.get("sent", ""), "msg_type": p.get("msg_type", ""),
                 "references": p.get("references", []), "effective": p.get("effective", ""),
                 "onset": p.get("onset", ""), "expires": p.get("expires", ""), "level": p["level"],
-                "phenomenon": p.get("phenomenon", ""), "zone": p.get("zone", ""),
+                "phenomenon": p.get("phenomenon", ""), "zone": zone,
                 "coastal": p.get("coastal", False), "probability": p.get("probability", ""),
                 "text": p.get("text", {}),
                 "polygons": [poly[0] for poly in f.get("geometry", {}).get("coordinates", []) if poly],
+                "area": area, "source": p.get("source", "AEMET"), "country": p.get("country", "ES"),
+                "province": areas.province_of_aemet_zone(zone, area), "marker": None,
             })
         except (KeyError, TypeError, IndexError):
             continue
@@ -497,8 +475,18 @@ def from_geojson(doc: dict) -> list[dict]:
 # ---------------------------------------------------------------- textos
 
 def text_lang(lang: str) -> str:
-    """AEMET publica en español e inglés: es para es, en para en, fr e it."""
+    """AEMET publica en español e inglés: es para es, en para el resto."""
     return "es" if lang == "es" else "en"
+
+
+def alert_text(alert: dict, lang: str) -> dict:
+    texts = alert.get("text") or {}
+    return texts.get(text_lang(lang)) or texts.get("es") or texts.get("en") or {}
+
+
+def country_name(alert: dict, lang: str) -> str:
+    iso = alert.get("country", "ES")
+    return t("España", lang) if iso == "ES" else t(areas.COUNTRIES.get(iso, ("", iso))[1], lang)
 
 
 def fmt_time(value: str) -> str:
@@ -508,7 +496,9 @@ def fmt_time(value: str) -> str:
 
 def phenomenon_label(alert: dict, lang: str) -> str:
     code = alert["phenomenon"]
-    return t(PHENOMENA[code], lang) if code in PHENOMENA else (code or t("Aviso", lang))
+    if code in PHENOMENA:
+        return t(PHENOMENA[code], lang)
+    return alert.get("phenomenon_en") or code or t("Aviso", lang)
 
 
 def _when(dt: datetime, tz, now: datetime, lang: str) -> str:
@@ -549,14 +539,18 @@ def status_text(alert: dict, lang: str, now: datetime | None = None) -> str:
 
 
 def describe(alert: dict, lang: str, now: datetime | None = None) -> str:
-    """Un aviso en tres líneas cortas, para el modelo."""
-    txt = alert["text"].get(text_lang(lang)) or alert["text"].get("es") or {}
-    area = (alert["text"].get("es") or txt).get("area", alert["zone"])
+    """Un aviso en tres o cuatro líneas cortas, para el modelo."""
+    txt = alert_text(alert, lang)
+    area = alert.get("area") or alert["zone"]
+    if alert.get("country", "ES") != "ES":
+        area += f" ({country_name(alert, lang)})"
     lines = [
         f"{t(LEVEL_LABELS[alert['level']], lang).upper()} · {phenomenon_label(alert, lang)} · {area}"
         + (f" ({t('costa', lang)})" if alert["coastal"] else ""),
         status_text(alert, lang, now),
     ]
+    if not alert["polygons"]:
+        lines.append(t("Zona sin dibujar: el servicio no da su contorno.", lang))
     if alert.get("near_km") is not None:
         lines.append(t("El punto no está dentro de esta zona costera, sino a {km} km: si está en la costa, le afecta.",
                        lang, km=number(alert["near_km"], lang)))
@@ -576,14 +570,24 @@ class Avisos:
         self.data = self.home / "data"
         self.data.mkdir(parents=True, exist_ok=True)
         self.geojson_path = self.data / "avisos.geojson"
+        self.markers_path = self.data / "marcadores.geojson"
+        self.alerts_path = self.data / "alerts.json"
         self.lock = threading.Lock()
         self.busy = False
-        self.config = self._load_config()
         self.state = read_json(self.data / "state.json", {})
-        doc = read_json(self.geojson_path, {})
-        self.alerts = from_geojson(doc) if isinstance(doc, dict) else []
-        # Al arrancar se reescribe la capa con el formato actual (por ejemplo, tras actualizar
-        # desde una versión anterior). `checked` sigue siendo la hora de la última descarga correcta.
+        if not isinstance(self.state, dict):
+            self.state = {}
+        self.config = self._load_config()
+        saved = read_json(self.alerts_path, None)
+        if isinstance(saved, list):
+            self.alerts = [a for a in saved if isinstance(a, dict) and a.get("level") in LEVELS]
+        else:  # actualización desde la 0.3: los avisos estaban solo en avisos.geojson
+            doc = read_json(self.geojson_path, {})
+            self.alerts = from_geojson(doc) if isinstance(doc, dict) else []
+            if self.state.get("updated"):
+                self.state.setdefault("sources", {}).setdefault("ES", {"checked": self.state["updated"], "error": ""})
+        # Al arrancar se reescriben las capas con el formato actual. `checked` sigue siendo la hora
+        # de la última descarga correcta.
         if self.state.get("updated"):
             self.write_geojson()
 
@@ -592,22 +596,34 @@ class Avisos:
     def _load_config(self) -> dict:
         cfg = dict(DEFAULT_CONFIG)
         saved = read_json(self.data / "config.json", {})
-        if isinstance(saved, dict):
-            cfg.update({k: v for k, v in saved.items() if k in DEFAULT_CONFIG})
-        return self._clean(cfg)
+        if not isinstance(saved, dict):
+            saved = {}
+        cfg.update({k: v for k, v in saved.items() if k in DEFAULT_CONFIG})
+        migrated = False
+        if "areas" not in saved:
+            if "channels" in saved:                    # configuración de la 0.3
+                cfg["areas"] = areas.migrate_channels(saved["channels"])
+                migrated = True
+            elif self.state.get("updated"):            # instalación anterior sin configurar: vigilaba toda España
+                cfg["areas"] = ["ES"]
+                migrated = True
+        cfg = self._clean(cfg)
+        if migrated:
+            write_atomic(self.data / "config.json", json.dumps(cfg, ensure_ascii=False, indent=2))
+        return cfg
 
     @staticmethod
     def _clean(cfg: dict) -> dict:
-        channels = [c for c in cfg.get("channels", []) if c in CHANNEL_NAMES]
-        if not channels or "AE" in channels:
-            channels = ["AE"]
-        cfg["channels"] = channels
+        cfg["areas"] = areas.clean(cfg.get("areas"))
         for key, (low, high) in LIMITS.items():
             try:
                 cfg[key] = max(low, min(high, int(cfg[key])))
             except (TypeError, ValueError):
                 cfg[key] = DEFAULT_CONFIG[key]
         return cfg
+
+    def configured(self) -> bool:
+        return bool(self.config["areas"])
 
     def save_settings(self, values: dict) -> None:
         cfg = dict(self.config)
@@ -618,21 +634,62 @@ class Avisos:
                 except (TypeError, ValueError):
                     raise UserError("Valor no válido en {campo}", campo=key)
                 cfg[key] = values[key]
-        if "channels" in values:
-            if not isinstance(values["channels"], list):
+        if "areas" in values:
+            if not isinstance(values["areas"], list):
                 raise UserError("Lista de zonas no válida")
-            cfg["channels"] = values["channels"]
+            cfg["areas"] = values["areas"]
+        old_sources = {areas.source_of(a) for a in self.config["areas"]}
         self.config = self._clean(cfg)
+        new_sources = {areas.source_of(a) for a in self.config["areas"]}
+        # Lo de fuentes que ya no se vigilan desaparece al momento.
+        if old_sources - new_sources:
+            self.alerts = [a for a in self.alerts if self._source_key(a) in new_sources]
+            for src in old_sources - new_sources:
+                self.state.get("sources", {}).pop(src, None)
+        if "areas" in values:
+            self.alerts = self._filter_provinces(self.alerts)
         write_atomic(self.data / "config.json", json.dumps(self.config, ensure_ascii=False, indent=2))
         if self.state.get("updated"):  # max_age_min y coverage al día sin esperar a la descarga
             self.write_geojson()
+        self._save_state()
+
+    @staticmethod
+    def _source_key(alert: dict) -> str:
+        return "ES" if alert.get("source", "AEMET") == "AEMET" else alert.get("country", "")
+
+    def _filter_provinces(self, alerts: list[dict]) -> list[dict]:
+        provs = areas.provinces_of(self.config["areas"])
+        if provs is None:
+            return alerts
+        return [a for a in alerts if a.get("source", "AEMET") != "AEMET" or a.get("province") in provs]
+
+    # -- cobertura y capas
 
     def coverage(self) -> list[list[float]] | None:
-        return coverage_for(self.config["channels"])
+        """Zonas donde se puede afirmar «sin avisos»: solo las de fuentes que respondieron en la última
+        descarga, y en los países con algún aviso sin polígono, ninguna (ese aviso podría cubrir el punto)."""
+        if not self.configured():
+            return None
+        sources = self.state.get("sources", {})
+        last = self.state.get("updated")
+        undrawn = {a.get("country") for a in self.alerts if not a["polygons"]}
+        boxes = []
+        for area in self.config["areas"]:
+            src = areas.source_of(area)
+            if not last or sources.get(src, {}).get("checked") != last:
+                continue
+            if src != "ES" and src in undrawn:
+                continue
+            boxes += areas.coverage_boxes(area)
+        return boxes or None
 
     def write_geojson(self) -> None:
-        doc = to_geojson(self.alerts, self.state.get("updated"), self.config["max_age_min"], self.coverage())
+        used = sorted({"AEMET" if areas.source_of(a) == "ES" else "MeteoAlarm" for a in self.config["areas"]})
+        doc = to_geojson(self.alerts, self.state.get("updated"), self.config["max_age_min"], self.coverage(),
+                         used or None)
         write_atomic(self.geojson_path, json.dumps(doc, ensure_ascii=False))
+        write_atomic(self.markers_path, json.dumps(markers_geojson(self.alerts), ensure_ascii=False))
+        write_atomic(self.alerts_path, json.dumps(self.alerts, ensure_ascii=False))
 
     def _save_state(self) -> None:
         write_atomic(self.data / "state.json", json.dumps(self.state, ensure_ascii=False, indent=2))
@@ -652,32 +709,65 @@ class Avisos:
         age = self.age_min(now)
         return age is None or age > self.config["max_age_min"]
 
+    def failed_sources(self) -> list[str]:
+        """Fuentes elegidas que fallaron en la última descarga."""
+        sources = self.state.get("sources", {})
+        last = self.state.get("updated")
+        wanted = {areas.source_of(a) for a in self.config["areas"]}
+        return sorted(s for s in wanted if sources.get(s, {}).get("checked") != last)
+
     # -- descarga
 
     def fetch(self) -> int:
-        """Descarga los avisos de los canales elegidos. Devuelve cuántos hay activos."""
+        """Descarga los avisos de las zonas elegidas. Devuelve cuántos hay activos."""
+        if not self.configured():
+            raise UserError("Falta la configuración inicial de Meteo: elige en su panel el país o las provincias que quieres vigilar. Hasta entonces no puedo saber si hay avisos.")
         with self.lock:
             if self.busy:
                 raise UserError("Ya hay una descarga en marcha")
             self.busy = True
-        self.state["last_attempt"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now = datetime.now(timezone.utc)
+        stamp = now.isoformat(timespec="seconds")
+        self.state["last_attempt"] = stamp
+        sources = self.state.setdefault("sources", {})
+        wanted = sorted({areas.source_of(a) for a in self.config["areas"]})
+        errors, ok, messages = [], [], 0
+        by_source: dict[str, list[dict]] = {}
+        for a in self.alerts:
+            by_source.setdefault(self._source_key(a), []).append(a)
         try:
-            caps: list[bytes] = []
-            for channel in self.config["channels"]:
-                caps += self._fetch_channel(channel)
-            now = datetime.now(timezone.utc)
-            parsed = [a for a in (parse_cap(c) for c in caps) if a]
-            alerts = current_alerts(parsed, now)
-            stamp = now.isoformat(timespec="seconds")
-            self.alerts = alerts
-            self.state.update({"updated": stamp, "error": "", "messages": len(caps)})
+            for src in wanted:
+                try:
+                    if src == "ES":
+                        caps = self._fetch_channel("AE")
+                        messages += len(caps)
+                        fresh = current_alerts([a for a in (parse_cap(c) for c in caps) if a], now)
+                    else:
+                        import meteoalarm
+                        slug = areas.COUNTRIES[src][0]
+                        url = areas.METEOALARM_FEED.format(slug=slug)
+                        fresh = [a for a in meteoalarm.parse_feed(download(url, timeout=45), src)
+                                 if parse_time(a["expires"]) and parse_time(a["expires"]) > now]
+                        messages += len(fresh)
+                    by_source[src] = fresh
+                    sources[src] = {"checked": stamp, "error": ""}
+                    ok.append(src)
+                except Exception as exc:  # esa fuente conserva lo anterior y queda sin cobertura
+                    msg = exc.translate("es") if isinstance(exc, UserError) else f"{type(exc).__name__}: {exc}"
+                    sources.setdefault(src, {})["error"] = msg
+                    errors.append(f"{src}: {msg}")
+            if not ok:
+                self.state["error"] = "; ".join(errors)
+                print(f"[mcp-meteo] error al descargar: {self.state['error']}", flush=True)
+                raise UserError("No se han podido descargar los avisos: {error}", error=self.state["error"])
+            alerts = [a for src in wanted for a in by_source.get(src, [])]
+            alerts = [a for a in alerts if parse_time(a["expires"]) and parse_time(a["expires"]) > now]
+            self.alerts = sort_alerts(self._filter_provinces(alerts))
+            self.state.update({"updated": stamp, "error": "; ".join(errors), "messages": messages})
             self.write_geojson()
-            print(f"[mcp-meteo] {len(alerts)} avisos activos ({len(caps)} mensajes CAP)", flush=True)
-            return len(alerts)
-        except Exception as exc:  # se conserva el fichero anterior
-            self.state["error"] = exc.translate("es") if isinstance(exc, UserError) else f"{type(exc).__name__}: {exc}"
-            print(f"[mcp-meteo] error al descargar: {self.state['error']}", flush=True)
-            raise UserError("No se han podido descargar los avisos: {error}", error=self.state["error"]) from exc
+            print(f"[mcp-meteo] {len(self.alerts)} avisos activos ({', '.join(ok)})"
+                  + (f"; errores: {'; '.join(errors)}" if errors else ""), flush=True)
+            return len(self.alerts)
         finally:
             self._save_state()
             self.busy = False
@@ -692,11 +782,11 @@ class Avisos:
         return [download(u) for u in singles]
 
     def schedule(self, stop: threading.Event) -> None:
-        """Hilo de fondo: descarga al arrancar y luego cada `interval_min` minutos."""
+        """Hilo de fondo: descarga al arrancar y luego cada `interval_min` minutos (si hay zonas elegidas)."""
         while not stop.is_set():
             last = parse_time(self.state.get("last_attempt", ""))
             due = not last or datetime.now(timezone.utc) - last >= timedelta(minutes=self.config["interval_min"])
-            if due and not self.busy:
+            if due and not self.busy and self.configured():
                 try:
                     self.fetch()
                 except UserError:
@@ -710,8 +800,9 @@ class Avisos:
               fuzzy: bool = False) -> list[dict]:
         """Avisos vigentes o que empiezan dentro de `hours`.
 
-        `area` busca en la zona, la isla, la provincia y la comunidad. Con `fuzzy`,
+        `area` busca en la zona, la isla, la provincia, la comunidad y el país. Con `fuzzy`,
         basta con que coincida una palabra significativa (por ejemplo, «Tenerife»).
+        Con coordenadas solo cuentan los avisos con polígono (y la cercanía a zonas costeras).
         """
         now = now or datetime.now(timezone.utc)
         limit = now + timedelta(hours=hours or self.config["hours"])
@@ -740,26 +831,32 @@ class Avisos:
             out.append(a)
         return out
 
+    def undrawn_near(self, lat: float, lon: float, hours: int | None = None) -> list[dict]:
+        """Avisos sin polígono de los países cuya caja exterior contiene el punto."""
+        out = []
+        for a in self.query(hours=hours):
+            if a["polygons"] or a.get("country", "ES") == "ES":
+                continue
+            bbox = areas.country_bbox(a["country"])
+            if bbox and bbox[0] <= lon <= bbox[2] and bbox[1] <= lat <= bbox[3]:
+                out.append(a)
+        return out
+
     def is_active_now(self, alert: dict, now: datetime | None = None) -> bool:
         onset = parse_time(alert["onset"])
         return not onset or onset <= (now or datetime.now(timezone.utc))
 
 
 def place_text(alert: dict) -> str:
-    """Todo lo que nombra el lugar de un aviso: zona, titular, isla, provincia y comunidad."""
-    names = [alert["zone"]] + [x.get("area", "") + " " + x.get("headline", "") for x in alert["text"].values()]
-    zone = alert["zone"]
-    names.append(CHANNEL_NAMES.get(f"AC{zone[:2]}", ""))
-    if zone[:2] == "65":
-        area = fold(" ".join(names))
-        names += [prov for prov, islands in CANARY_PROVINCES.items() if any(i in area for i in islands)]
-    elif zone[:2] != "64":
-        names.append(PROVINCES.get(zone[2:4], ""))
+    """Todo lo que nombra el lugar de un aviso: zona, titular, isla, provincia, comunidad y país."""
+    names = [alert["zone"], alert.get("area", "")] + [x.get("area", "") + " " + x.get("headline", "")
+                                                       for x in (alert.get("text") or {}).values()]
+    iso = alert.get("country", "ES")
+    if iso == "ES":
+        prov = alert.get("province", "")
+        names += [areas.PROVINCE_NAMES.get(prov, ""), areas.PROVINCE_ALIASES.get(prov, ""),
+                  areas.COMMUNITY_NAMES.get(areas.COMMUNITY_OF.get(prov, ""), "")]
+        names += [t("España", lang) for lang in LANGS]
+    elif iso in areas.COUNTRIES:
+        names += [t(areas.COUNTRIES[iso][1], lang) for lang in LANGS]
     return fold(" ".join(names))
-
-
-def fold(text: str) -> str:
-    """Minúsculas y sin acentos, para comparar nombres de zonas."""
-    import unicodedata
-    norm = unicodedata.normalize("NFKD", text or "")
-    return "".join(c for c in norm if not unicodedata.combining(c)).lower()

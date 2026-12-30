@@ -3,7 +3,7 @@
 """Traducciones de mcp-meteo.
 
 El texto en español es a la vez el texto de partida y la clave de traducción.
-Los otros idiomas están en i18n/{en,fr,it}.json. Si falta una traducción se
+Los otros idiomas están en i18n/{en,fr,it,de}.json. Si falta una traducción se
 usa el inglés y, si tampoco está, el español.
 """
 from __future__ import annotations
@@ -12,13 +12,13 @@ import json
 import os
 from pathlib import Path
 
-LANGS = ("es", "en", "fr", "it")
+LANGS = ("es", "en", "fr", "it", "de")
 _DIR = Path(__file__).resolve().parent.parent / "i18n"
 _cache: dict[str, dict[str, str]] = {}
 
 
 def norm(lang: str | None) -> str:
-    """Devuelve uno de los cuatro idiomas; cualquier otro se trata como inglés."""
+    """Devuelve uno de los cinco idiomas; cualquier otro se trata como inglés."""
     code = (lang or "").strip().lower().replace("_", "-")[:2]
     return code if code in LANGS else "en"
 
@@ -49,7 +49,7 @@ def t(text: str, lang: str | None = None, **values) -> str:
 
 
 def table(text: str) -> dict[str, str]:
-    """El mismo texto en los cuatro idiomas, para mcp.json y kasaii.json."""
+    """El mismo texto en los cinco idiomas, para mcp.json y kasaii.json."""
     return {code: t(text, code) for code in LANGS}
 
 
@@ -63,6 +63,6 @@ def lang_from_headers(headers) -> str:
 
 
 def number(value: float, lang: str, decimals: int = 1) -> str:
-    """Número con la coma decimal de es, fr e it, y el punto de en."""
+    """Número con la coma decimal de es, fr, it y de, y el punto de en."""
     text = f"{value:.{decimals}f}"
     return text if norm(lang) == "en" else text.replace(".", ",")

@@ -4,7 +4,7 @@
 
 Saca los textos de t(), table() y UserError() en Python, de t() en el panel,
 de las marcas data-t, data-ph y data-label del HTML, y de los nombres de
-niveles y fenómenos de src/avisos.py.
+niveles y fenómenos de src/avisos.py y los países de src/areas.py.
 
 Uso: python tools/check_i18n.py [--list]
 """
@@ -36,6 +36,8 @@ def keys() -> set[str]:
     import avisos  # noqa: E402
     found.update(avisos.LEVEL_LABELS.values())
     found.update(avisos.PHENOMENA.values())
+    import areas  # noqa: E402
+    found.update(name for _, name in areas.COUNTRIES.values())
     return found
 
 
@@ -45,7 +47,7 @@ def main() -> int:
         print(json.dumps(sorted(wanted), ensure_ascii=False, indent=1))
         return 0
     errors = []
-    for code in ("en", "fr", "it"):
+    for code in ("en", "fr", "it", "de"):
         path = ROOT / "i18n" / f"{code}.json"
         try:
             data = json.loads(path.read_text(encoding="utf-8"))

@@ -40,6 +40,11 @@ article p{margin:2px 0}
 .feed{display:flex;gap:12px;align-items:center;border-bottom:1px solid var(--line);padding:8px 0}
 .feed label{flex:1;min-width:0;cursor:pointer}
 .empty{text-align:center;color:var(--soft);padding:40px 0}
+.note{border:1px solid var(--accent);background:var(--card);border-radius:6px;padding:8px 12px;margin:10px 0}
+.cols{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));column-gap:16px}
+details{border-bottom:1px solid var(--line)}
+summary{cursor:pointer;padding:8px 0;font-weight:600}
+details .feed{padding-left:8px}
 .ok{color:var(--ok)}.bad{color:var(--bad)}
 fieldset{border:0;border-top:1px solid var(--line);padding:10px 0;margin:0}
 legend{font:700 18px/1.3 Georgia,serif;padding:0 0 4px}
@@ -53,7 +58,7 @@ code{font-size:13px;word-break:break-all}
 <main>
 <header>
   <h1>Meteo</h1>
-  <p class="soft" data-t="Avisos meteorológicos de AEMET">Avisos meteorológicos de AEMET</p>
+  <p class="soft" data-t="Avisos meteorológicos oficiales de España y Europa">Avisos meteorológicos oficiales de España y Europa</p>
 </header>
 
 <nav role="tablist">
@@ -61,6 +66,11 @@ code{font-size:13px;word-break:break-all}
   <button role="tab" id="tab-zones" data-tab="zones" data-t="Zonas">Zonas</button>
   <button role="tab" id="tab-settings" data-tab="settings" data-t="Ajustes">Ajustes</button>
 </nav>
+
+<div id="setupnote" class="note" hidden>
+  <span data-t="Todavía no has elegido qué zonas vigilar. Elige tu provincia, varias provincias o países: hasta entonces no se descarga ningún aviso.">Todavía no has elegido qué zonas vigilar. Elige tu provincia, varias provincias o países: hasta entonces no se descarga ningún aviso.</span>
+  <button class="link" type="button" id="gozones" data-t="Elegir zonas">Elegir zonas</button>
+</div>
 
 <div id="msg" hidden></div>
 
@@ -81,13 +91,19 @@ code{font-size:13px;word-break:break-all}
 </section>
 
 <section id="zones" role="tabpanel" hidden>
-  <h2 data-t="Ámbito de los avisos">Ámbito de los avisos</h2>
-  <p class="soft" data-t="Elige toda España o solo algunas comunidades. Al cambiarlo se descargan de nuevo.">Elige toda España o solo algunas comunidades. Al cambiarlo se descargan de nuevo.</p>
-  <div id="channels"></div>
-  <h2 data-t="Capa para el mapa">Capa para el mapa</h2>
+  <p class="soft" data-t="Elige tu provincia, varias, toda España o países de Europa. Al cambiarlo se descargan de nuevo.">Elige tu provincia, varias, toda España o países de Europa. Al cambiarlo se descargan de nuevo.</p>
+  <p id="chosen"></p>
+  <h2 data-t="España (AEMET)">España (AEMET)</h2>
+  <div id="spain"></div>
+  <h2 data-t="Otros países de Europa (MeteoAlarm)">Otros países de Europa (MeteoAlarm)</h2>
+  <p class="soft" data-t="La mayoría de países no dan el contorno de sus zonas: esos avisos se marcan en el centro de su región, si se encuentra, o solo salen en la lista.">La mayoría de países no dan el contorno de sus zonas: esos avisos se marcan en el centro de su región, si se encuentra, o solo salen en la lista.</p>
+  <div id="countries" class="cols"></div>
+  <h2 data-t="Capas para el mapa">Capas para el mapa</h2>
   <p class="soft" data-t="Otros servidores MCP, como Mapas, pueden leer los avisos con sus polígonos desde este fichero o esta dirección:">Otros servidores MCP, como Mapas, pueden leer los avisos con sus polígonos desde este fichero o esta dirección:</p>
   <p><code id="gpath"></code></p>
   <p><code id="gurl"></code></p>
+  <p class="soft" data-t="Los avisos sin zona dibujada, como marcadores:">Los avisos sin zona dibujada, como marcadores:</p>
+  <p><code id="mpath"></code></p>
 </section>
 
 <section id="settings" role="tabpanel" hidden>
@@ -95,7 +111,7 @@ code{font-size:13px;word-break:break-all}
     <fieldset>
       <legend data-t="Descarga">Descarga</legend>
       <div class="set"><label for="interval_min" data-t="Descargar cada (minutos)">Descargar cada (minutos)</label><input id="interval_min" type="number" min="5" max="1440"></div>
-      <p class="soft help" data-t="AEMET actualiza los avisos cuando cambian. Con 15 minutos basta.">AEMET actualiza los avisos cuando cambian. Con 15 minutos basta.</p>
+      <p class="soft help" data-t="Los servicios meteorológicos actualizan los avisos cuando cambian. Con 15 minutos basta.">Los servicios meteorológicos actualizan los avisos cuando cambian. Con 15 minutos basta.</p>
       <div class="set"><label for="max_age_min" data-t="Datos anticuados tras (minutos)">Datos anticuados tras (minutos)</label><input id="max_age_min" type="number" min="15" max="1440"></div>
       <p class="soft help" data-t="Pasado este tiempo sin descargar, las respuestas avisan de que no se puede confirmar que no haya avisos.">Pasado este tiempo sin descargar, las respuestas avisan de que no se puede confirmar que no haya avisos.</p>
     </fieldset>
@@ -142,7 +158,7 @@ function setTheme(theme) {
 async function getJson(url) { const r = await fetch(url); if (!r.ok) throw new Error(r.status); return r.json(); }
 
 async function setLang(code) {
-  lang = ["es", "en", "fr", "it"].includes(code) ? code : "en";
+  lang = ["es", "en", "fr", "it", "de"].includes(code) ? code : "en";
   document.documentElement.lang = lang;
   dict = {}; dictEn = {};
   try { if (lang !== "es") dict = await getJson("i18n/" + lang + ".json"); } catch (e) {}
@@ -186,10 +202,11 @@ function fold(s) { return (s || "").normalize("NFKD").replace(/[\u0300-\u036f]/g
 
 function render() {
   const fetchBtn = document.getElementById("fetch");
-  fetchBtn.disabled = state.busy;
+  fetchBtn.disabled = state.busy || !state.configured;
   fetchBtn.textContent = state.busy ? t("Descargando…") : t("Actualizar ahora");
   document.getElementById("fresh").textContent = state.updated ? t("Última actualización: {fecha}", { fecha: state.updated }) : "";
-  renderAlerts(); renderChannels(); renderSettings();
+  document.getElementById("setupnote").hidden = state.configured;
+  renderAlerts(); renderZones(); renderSettings();
 }
 
 function renderAlerts() {
@@ -197,11 +214,13 @@ function renderAlerts() {
   const min = Number(document.getElementById("level").value);
   const needle = fold(document.getElementById("filter").value);
   const rank = { amarillo: 1, naranja: 2, rojo: 3 };
-  const items = state.alerts.filter(a => rank[a.level] >= min && (!needle || fold(a.area + " " + a.headline).includes(needle)));
+  const items = state.alerts.filter(a => rank[a.level] >= min && (!needle || fold(a.area + " " + a.country + " " + a.headline).includes(needle)));
   const out = [];
   if (state.error) out.push(el("p", { class: "bad" }, "✗ " + state.error));
   if (state.stale) out.push(el("p", { class: "soft" }, state.freshness));
-  if (!items.length) {
+  if (!state.configured) {
+    out.push(el("p", { class: "empty" }, t("Elige primero qué zonas vigilar en la pestaña Zonas.")));
+  } else if (!items.length) {
     out.push(el("p", { class: "empty" }, state.updated ? t("No hay avisos activos. Los datos se actualizan solos cada {n} minutos.", { n: state.settings.interval_min }) : t("Todavía no hay datos. Pulsa «Actualizar ahora».")));
   } else {
     out.push(el("p", { class: "soft" }, t("Avisos: {n}", { n: items.length })));
@@ -217,46 +236,66 @@ function renderAlerts() {
 function article(a) {
   const when = a.status || t("De {inicio} a {fin}", { inicio: a.onset, fin: a.expires });
   const detail = [a.parameter, a.probability && t("probabilidad {p}", { p: a.probability })].filter(Boolean).join(" · ");
-  const foot = el("p", { class: "soft" }, when);
+  const foot = el("p", { class: "soft" }, when + " · " + a.source);
   if (embedded) {
     foot.append(" · ", el("button", { class: "link", type: "button", onclick: () => addToChat(a) }, t("Añadir al chat")));
   }
   return el("article", {},
     el("a", { href: a.web, target: "_blank", rel: "noopener noreferrer" }, a.headline || (a.phenomenon + " · " + a.area)),
-    el("p", {}, a.phenomenon + " · " + a.area + (a.coastal ? " (" + t("costa") + ")" : "")),
+    el("p", {}, a.phenomenon + " · " + a.area + (a.country ? " (" + a.country + ")" : "") + (a.coastal ? " (" + t("costa") + ")" : "")),
+    a.drawn ? null : el("p", { class: "tag" }, t("Zona sin dibujar: el servicio no da su contorno.")),
     detail ? el("p", {}, detail) : null,
     a.instruction ? el("p", { class: "soft" }, a.instruction) : null,
     foot);
 }
 
 function addToChat(a) {
-  const text = [a.headline, a.phenomenon + " · " + a.area, t("De {inicio} a {fin}", { inicio: a.onset, fin: a.expires }), a.status, a.parameter, a.instruction, t("Fuente: AEMET")].filter(Boolean).join("\n");
-  window.parent.postMessage({ type: "kasaii:add-to-chat", cite: ("[AEMET] " + a.level_label + " · " + a.area).slice(0, 300), text: text.slice(0, 20000) }, "*");
+  const place = a.area + (a.country ? " (" + a.country + ")" : "");
+  const text = [a.headline, a.phenomenon + " · " + place, t("De {inicio} a {fin}", { inicio: a.onset, fin: a.expires }), a.status, a.parameter, a.instruction, t("Fuente: {fuente}", { fuente: a.source })].filter(Boolean).join("\n");
+  window.parent.postMessage({ type: "kasaii:add-to-chat", cite: ("[" + a.source + "] " + a.level_label + " · " + place).slice(0, 300), text: text.slice(0, 20000) }, "*");
   msg(t("Añadido al chat"));
 }
 
-function renderChannels() {
-  const box = document.getElementById("channels");
-  const all = state.channels.find(c => c.id === "AE");
-  box.replaceChildren(...state.channels.map(c => {
-    const id = "ch-" + c.id;
-    const input = el("input", { type: "checkbox", id, checked: c.enabled, disabled: state.busy || (c.id !== "AE" && all.enabled) });
-    input.addEventListener("change", () => {
-      let ids;
-      if (c.id === "AE") ids = input.checked ? ["AE"] : [];
-      else ids = state.channels.filter(x => x.id !== "AE" && (x.id === c.id ? input.checked : x.enabled)).map(x => x.id);
-      if (!ids.length && c.id === "AE") { // sin España entera hay que elegir comunidades
-        for (const n of box.querySelectorAll("input")) n.disabled = false;
-        input.checked = false; all.enabled = false;
-        msg(t("Elige al menos una comunidad."));
-        return;
-      }
-      act("api/channels", { channels: ids.length ? ids : ["AE"] }, t("Zonas guardadas. Descargando avisos…"));
-    });
-    return el("div", { class: "feed" }, input, el("label", { for: id }, c.name));
-  }));
+function currentAreas() {
+  const out = [];
+  if (state.spain.all) out.push("ES");
+  else for (const c of state.spain.communities) for (const p of c.provinces) if (p.enabled) out.push(p.id);
+  for (const c of state.countries) if (c.enabled) out.push(c.id);
+  return out;
+}
+
+function toggleArea(id, on) {
+  let areas = currentAreas().filter(x => x !== id);
+  if (on) {
+    if (id === "ES") areas = areas.filter(x => !x.startsWith("ES-"));
+    areas.push(id);
+  }
+  act("api/areas", { areas }, areas.length ? t("Zonas guardadas. Descargando avisos…") : t("No hay ninguna zona elegida."));
+}
+
+function checkRow(id, label, checked, disabled) {
+  const input = el("input", { type: "checkbox", id: "z-" + id, checked, disabled: disabled || state.busy });
+  input.addEventListener("change", () => toggleArea(id, input.checked));
+  return el("div", { class: "feed" }, input, el("label", { for: "z-" + id }, label));
+}
+
+function renderZones() {
+  const open = new Set([...document.querySelectorAll("#spain details[open]")].map(d => d.dataset.name));
+  document.getElementById("chosen").textContent = state.configured ? t("Elegido: {lista}", { lista: state.chosen.join(", ") }) : "";
+  const spain = [checkRow("ES", t("Toda España"), state.spain.all, false)];
+  for (const c of state.spain.communities) {
+    const n = c.provinces.filter(p => p.enabled).length;
+    const det = el("details", { "data-name": c.name },
+      el("summary", {}, c.name + (n ? " · " + t("Elegidas: {n}", { n }) : "")),
+      c.provinces.map(p => checkRow(p.id, p.name, p.enabled || state.spain.all, state.spain.all)));
+    if (n || open.has(c.name)) det.open = true;
+    spain.push(det);
+  }
+  document.getElementById("spain").replaceChildren(...spain);
+  document.getElementById("countries").replaceChildren(...state.countries.map(c => checkRow(c.id, c.name, c.enabled, false)));
   document.getElementById("gpath").textContent = state.geojson_path;
   document.getElementById("gurl").textContent = location.origin + "/avisos.geojson";
+  document.getElementById("mpath").textContent = state.markers_path;
 }
 
 function renderSettings() {
@@ -265,6 +304,7 @@ function renderSettings() {
 }
 
 document.querySelectorAll("nav button").forEach(b => b.addEventListener("click", () => showTab(b.dataset.tab)));
+document.getElementById("gozones").addEventListener("click", () => showTab("zones"));
 document.getElementById("fetch").addEventListener("click", () => act("api/fetch", {}, null));
 document.getElementById("level").addEventListener("change", renderAlerts);
 document.getElementById("filter").addEventListener("input", renderAlerts);
@@ -286,7 +326,7 @@ window.addEventListener("message", async e => {
   setTheme(q.get("theme"));
   if (!q.get("theme")) matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => setTheme(null));
   await setLang(q.get("lang") || (navigator.language || "es").slice(0, 2));
-  showTab("alerts");
+  showTab(location.pathname.endsWith("/setup") ? "zones" : "alerts");
   load();
   setInterval(() => { if (!document.hidden) load(); }, 60000);
 })();

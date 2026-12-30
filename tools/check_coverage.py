@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 maxlinux2000
-"""Comprueba que las cajas de cobertura no pisan otros países.
+"""Comprueba que las cajas de cobertura hechas a mano para España (areas.COVERAGE_ES)
+no pisan otros países. Las de provincias y países europeos salen de
+tools/build_geodata.py, que ya deja los márgenes al generarlas.
 
 Herramienta para quien desarrolla, no para el servidor ni para el CI: necesita
 shapely y las fronteras 1:10m de Natural Earth (dominio público).

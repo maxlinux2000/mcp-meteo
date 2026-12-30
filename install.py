@@ -27,7 +27,7 @@ LAUNCH_AGENT = "org.kasaii.mcp-meteo"
 WIN_TASK = "mcp-meteo"
 COPY_DIRS = ["src", "web", "i18n", "tools", "assets"]
 COPY_FILES = ["start-mcp-meteo.sh", "start-mcp-meteo.bat", "requirements.txt", "kasaii.json", "LICENSE",
-              "THIRD_PARTY.md", "README.md", "README.en.md", "README.fr.md", "README.it.md",
+              "THIRD_PARTY.md", "README.md", "README.en.md", "README.fr.md", "README.it.md", "README.de.md",
               "install.py", "install.sh", "install.ps1"]
 
 

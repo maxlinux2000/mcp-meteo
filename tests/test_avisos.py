@@ -179,9 +179,14 @@ class CoverageTests(unittest.TestCase):
         for name, (lat, lon) in self.OUTSIDE.items():
             self.assertFalse(avisos.in_coverage(avisos.COVERAGE_AE, lat, lon), name)
 
-    def test_only_whole_spain_declares_coverage(self):
-        self.assertEqual(avisos.coverage_for(["AE"]), avisos.COVERAGE_AE)
-        self.assertIsNone(avisos.coverage_for(["AC77"]))
+    def test_coverage_of_areas(self):
+        self.assertEqual(avisos.coverage_for(["ES"]), avisos.COVERAGE_AE)
+        self.assertIsNone(avisos.coverage_for([]))
+        girona = avisos.coverage_for(["ES-17"])
+        self.assertTrue(avisos.in_coverage(girona, 42.262, 3.175))      # Roses
+        self.assertFalse(avisos.in_coverage(girona, 41.39, 2.17))       # Barcelona
+        self.assertFalse(avisos.in_coverage(girona, 42.432, 1.928))     # Puigcerdà, a 1 km de Francia
+        self.assertTrue(avisos.in_coverage(avisos.coverage_for(["PT"]), 38.72, -9.14))  # Lisboa
         self.assertFalse(avisos.in_coverage(None, 40.42, -3.70))
 
 
@@ -222,26 +227,113 @@ class CoastalTests(unittest.TestCase):
         self.assertEqual(a["text"]["es"]["parameter"], "Viento del norte de 50 a 60 km/h (fuerza 7) con olas de 2 a 3 m")
 
 
+def atom(*entries: str) -> bytes:
+    return ("<?xml version='1.0' encoding='UTF-8'?>"
+            "<feed xmlns='http://www.w3.org/2005/Atom' xmlns:cap='urn:oasis:names:tc:emergency:cap:1.2'>"
+            "<title>MeteoAlarm</title>" + "".join(entries) + "</feed>").encode("utf-8")
+
+
+def ma_entry(title, area, onset=-1, expires=12, geocode="", polygon="", severity="Moderate", event="x") -> str:
+    geo = f"<cap:geocode><valueName>NUTS3</valueName><value>{geocode}</value></cap:geocode>" if geocode else ""
+    poly = f"<cap:polygon>{polygon}</cap:polygon>" if polygon else ""
+    return (f"<entry><title>{title}</title><link href='https://feeds.meteoalarm.org/api/v1/warnings/x'/>"
+            f"<cap:areaDesc>{area}</cap:areaDesc><cap:event>{event}</cap:event><cap:severity>{severity}</cap:severity>"
+            f"<cap:status>Actual</cap:status><cap:message_type>Alert</cap:message_type>"
+            f"<cap:sent>{iso(-2)}</cap:sent><cap:effective>{iso(onset)}</cap:effective>"
+            f"<cap:onset>{iso(onset)}</cap:onset><cap:expires>{iso(expires)}</cap:expires>{geo}{poly}</entry>")
+
+
+FRANCE = atom(
+    ma_entry("Yellow Snow-ice Warning issued for France - Haute-Savoie", "Haute-Savoie", geocode="FR718"),
+    ma_entry("Orange Coastalevent Warning issued for France - Pyrénées-Atlantiques", "Pyrénées-Atlantiques",
+             polygon="43.35,-1.75 43.6,-1.5 43.6,-1.3 43.35,-1.4 43.35,-1.75"),
+    ma_entry("Green Warning issued for France - Paris", "Paris"),
+    ma_entry("Yellow Wind Warning issued for France - Somewhere-Unknown", "Somewhere-Unknown"),
+)
+
+
+class MeteoAlarmTests(unittest.TestCase):
+    def test_parse_feed(self):
+        import meteoalarm
+        alerts = {a["area"]: a for a in meteoalarm.parse_feed(FRANCE, "FR")}
+        self.assertEqual(set(alerts), {"Haute-Savoie", "Pyrénées-Atlantiques", "Somewhere-Unknown"})  # verde fuera
+        hs = alerts["Haute-Savoie"]
+        self.assertEqual((hs["level"], hs["phenomenon"], hs["zone"], hs["country"]), ("amarillo", "NE", "FR718", "FR"))
+        self.assertFalse(hs["polygons"])
+        lat, lon = hs["marker"]                                   # centro de la región de Natural Earth
+        self.assertTrue(45.7 < lat < 46.5 and 6.0 < lon < 7.1)
+        pa = alerts["Pyrénées-Atlantiques"]
+        self.assertEqual((pa["level"], pa["phenomenon"], pa["coastal"]), ("naranja", "CO", True))
+        self.assertTrue(pa["polygons"] and pa["marker"] is None)
+        self.assertIsNone(alerts["Somewhere-Unknown"]["marker"])  # sin región con ese nombre: solo en la lista
+
+    def test_level_from_title_not_severity(self):
+        import meteoalarm
+        feed = atom(ma_entry("Yellow Wind Warning issued for Germany - Kreis Augsburg", "Kreis Augsburg", severity="Minor"))
+        self.assertEqual(meteoalarm.parse_feed(feed, "DE")[0]["level"], "amarillo")
+
+    def test_split_entries_are_merged(self):
+        import meteoalarm
+        a = "60.0,4.5 60.3,4.5 60.3,5.0 60.0,5.0"
+        b = "60.4,4.5 60.7,4.5 60.7,5.0 60.4,5.0"
+        feed = atom(ma_entry("Yellow Wind Warning issued for Norway - Karmoey - Maaloey", "Karmoey - Maaloey", polygon=a),
+                    ma_entry("Yellow Wind Warning issued for Norway - Karmoey - Maaloey", "Karmoey - Maaloey", polygon=b))
+        alerts = meteoalarm.parse_feed(feed, "NO")
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(len(alerts[0]["polygons"]), 2)
+
+
 class StateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.orig = avisos.download
-        tar = tar_of({"1.xml": cap("A1"), "2.xml": cap("B1", level="amarillo", code="VI;Vientos",
-                                                         zone="711501", area="Costa de A Coruña",
-                                                         polygon="43.1,-8.9 43.4,-8.9 43.4,-8.2 43.1,-8.2", onset=20, expires=30),
-                      "3.xml": cap("C1", minor=True),
-                      "4.xml": cap("T1", level="amarillo", code="CO;Costeros", zone="653803C",
-                                   area="Costa - Este, sur y oeste de Tenerife",
-                                   polygon="28.0,-16.9 28.5,-16.9 28.5,-16.1 28.0,-16.1", onset=13, expires=24)})
-        avisos.download = lambda url, timeout=30: RSS if url.endswith(".xml") and "rss" in url else tar
+        self.tar = tar_of({"1.xml": cap("A1"), "2.xml": cap("B1", level="amarillo", code="VI;Vientos",
+                                                              zone="711501", area="Costa de A Coruña",
+                                                              polygon="43.1,-8.9 43.4,-8.9 43.4,-8.2 43.1,-8.2", onset=20, expires=30),
+                           "3.xml": cap("C1", minor=True),
+                           "4.xml": cap("T1", level="amarillo", code="CO;Costeros", zone="653803C",
+                                        area="Costa - Este, sur y oeste de Tenerife",
+                                        polygon="28.0,-16.9 28.5,-16.9 28.5,-16.1 28.0,-16.1", onset=13, expires=24)})
+        avisos.download = self.fake_download
+
+    def fake_download(self, url, timeout=30):
+        if "meteoalarm" in url:
+            return FRANCE
+        return RSS if url.endswith(".xml") and "rss" in url else self.tar
+
+    def make(self, area_list=("ES",)):
+        av = avisos.Avisos(self.home)
+        av.save_settings({"areas": list(area_list)})
+        return av
 
     def tearDown(self):
         avisos.download = self.orig
         self.tmp.cleanup()
 
-    def test_fetch_query_and_reload(self):
+    def test_fresh_install_needs_setup(self):
+        import server
         av = avisos.Avisos(self.home)
+        self.assertFalse(av.configured())
+        self.assertIsNone(av.coverage())
+        with self.assertRaises(avisos.UserError):
+            av.fetch()
+        server.AV = av
+        for tool in ("meteo_alerts", "meteo_alerts_at_point", "meteo_update"):
+            text = server.call_tool(tool, {"lat": 40.4, "lon": -3.7}, "de")
+            self.assertIn("Ersteinrichtung", text)
+            self.assertNotIn("keine Warnungen", text.lower())
+
+    def test_migration_from_0_3(self):
+        (self.home / "data").mkdir()
+        (self.home / "data" / "config.json").write_text(json.dumps({"channels": ["AC69"]}), encoding="utf-8")
+        self.assertEqual(avisos.Avisos(self.home).config["areas"], ["ES-08", "ES-17", "ES-25", "ES-43"])
+        (self.home / "data" / "config.json").unlink()
+        (self.home / "data" / "state.json").write_text(json.dumps({"updated": iso(-1)}), encoding="utf-8")
+        self.assertEqual(avisos.Avisos(self.home).config["areas"], ["ES"])  # vigilaba toda España por defecto
+
+    def test_fetch_query_and_reload(self):
+        av = self.make()
         self.assertTrue(av.is_stale())
         self.assertEqual(av.fetch(), 3)
         self.assertFalse(av.is_stale())
@@ -261,31 +353,42 @@ class StateTests(unittest.TestCase):
         self.assertEqual((p["level"], p["phenomenon_name"], p["source"]), ("naranja", "Lluvias", "AEMET"))
         self.assertEqual(p["areas"], ["Litoral sur de Alicante"])
         self.assertTrue(p["title"] and p["measure"])
-        av.save_settings({"max_age_min": 90, "channels": ["AC77"]})
+        # Solo la provincia de Alicante: se filtran los avisos y la cobertura es la de la provincia
+        av.save_settings({"max_age_min": 90, "areas": ["ES-03"]})
         doc = json.loads((self.home / "data" / "avisos.geojson").read_text(encoding="utf-8"))
         self.assertEqual(doc["max_age_min"], 90)
-        self.assertNotIn("coverage", doc)                         # comunidades sueltas: sin cobertura
-        av.save_settings({"channels": ["AE"]})
-        again = avisos.Avisos(self.home)                          # se recarga del GeoJSON
+        self.assertEqual([f["properties"]["id"] for f in doc["features"]], ["A1"])
+        self.assertTrue(avisos.in_coverage(doc["coverage"], 38.345, -0.481))      # Alicante
+        self.assertFalse(avisos.in_coverage(doc["coverage"], 40.42, -3.70))       # Madrid
+        av.save_settings({"areas": ["ES"]})
+        av.fetch()
+        again = avisos.Avisos(self.home)                          # se recarga de alerts.json
         self.assertEqual(len(again.query(hours=48)), 3)
 
-    def test_upgrade_rewrites_old_layer(self):
-        av = avisos.Avisos(self.home)
+    def test_upgrade_from_0_3_files(self):
+        av = self.make()
         av.fetch()
-        path = self.home / "data" / "avisos.geojson"
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        for key in ("checked", "coverage", "max_age_min"):  # así era el fichero de la v0.1.0
+        data = self.home / "data"
+        doc = json.loads((data / "avisos.geojson").read_text(encoding="utf-8"))
+        for key in ("checked", "coverage", "max_age_min"):
             doc.pop(key)
-        path.write_text(json.dumps(doc), encoding="utf-8")
-        avisos.Avisos(self.home)                                  # arranque sin red
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        (data / "avisos.geojson").write_text(json.dumps(doc), encoding="utf-8")
+        (data / "alerts.json").unlink()
+        (data / "config.json").unlink()
+        state = json.loads((data / "state.json").read_text(encoding="utf-8"))
+        state.pop("sources")
+        (data / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        again = avisos.Avisos(self.home)                          # arranque sin red
+        self.assertEqual(again.config["areas"], ["ES"])
+        self.assertEqual(len(again.alerts), 3)
+        doc = json.loads((data / "avisos.geojson").read_text(encoding="utf-8"))
         self.assertEqual(doc["checked"], av.state["updated"])
         self.assertEqual(doc["coverage"], avisos.COVERAGE_AE)
 
     def test_area_names(self):
-        av = avisos.Avisos(self.home)
+        av = self.make()
         av.fetch()
-        ids = lambda **kw: sorted(a["id"] for a in av.query(hours=48, **kw))
+        ids = lambda **kw: sorted(a["id"] for a in av.query(hours=48, **kw))  # noqa: E731
         self.assertEqual(ids(area="Santa Cruz de Tenerife"), ["T1"])   # provincia deducida de la isla
         self.assertEqual(ids(area="tenerife"), ["T1"])
         self.assertEqual(ids(area="Las Palmas"), [])
@@ -298,7 +401,7 @@ class StateTests(unittest.TestCase):
 
     def test_unknown_place_never_says_none(self):
         import server
-        server.AV = avisos.Avisos(self.home)
+        server.AV = self.make()
         server.AV.fetch()
         text = server.call_tool("meteo_alerts", {"area": "Benidorm"}, "es")
         self.assertNotIn("No hay avisos activos", text)
@@ -312,10 +415,52 @@ class StateTests(unittest.TestCase):
         state = server.panel_state("it")                          # lo que dibuja el panel
         self.assertEqual(len(state["alerts"]), 3)
         self.assertTrue(all(a["status"].startswith(("In vigore", "Prossima")) for a in state["alerts"]))
+        self.assertEqual(len(state["spain"]["communities"]), 19)
+        self.assertTrue(state["spain"]["all"])
+
+    def test_europe_layers_and_coverage(self):
+        import server
+        av = server.AV = self.make(["ES", "FR"])
+        self.assertEqual(av.fetch(), 6)                           # 3 de AEMET y 3 de Francia
+        data = self.home / "data"
+        doc = json.loads((data / "avisos.geojson").read_text(encoding="utf-8"))
+        ids = {f["properties"]["area"]: f["properties"] for f in doc["features"]}
+        self.assertIn("Pyrénées-Atlantiques", ids)                # con polígono: en la capa de siempre
+        self.assertNotIn("Haute-Savoie", ids)                     # sin polígono: no
+        self.assertEqual(ids["Pyrénées-Atlantiques"]["country"], "FR")
+        self.assertEqual(doc["source"], "AEMET, MeteoAlarm")
+        markers = json.loads((data / "marcadores.geojson").read_text(encoding="utf-8"))
+        self.assertEqual([f["properties"]["area"] for f in markers["features"]], ["Haute-Savoie"])
+        self.assertEqual(markers["features"][0]["geometry"]["type"], "Point")
+        # Francia tiene avisos sin polígono: no se declara cubierta; España sí
+        self.assertTrue(avisos.in_coverage(doc["coverage"], 40.42, -3.70))
+        self.assertFalse(avisos.in_coverage(doc["coverage"], 48.857, 2.352))
+        text = server.call_tool("meteo_alerts_at_point", {"lat": 45.9, "lon": 6.4}, "es")  # Haute-Savoie
+        self.assertIn("Hay avisos sin zona dibujada en Francia", text)
+        self.assertIn("Zona sin dibujar", text)
+        text = server.call_tool("meteo_alerts", {"area": "Francia"}, "en")
+        self.assertIn("Haute-Savoie (France)", text)
+        self.assertIn("MeteoAlarm (EUMETNET)", text)
+
+    def test_failed_source_loses_only_its_coverage(self):
+        import server
+        av = server.AV = self.make(["ES", "PT"])
+
+        def partial(url, timeout=30):
+            if "meteoalarm" in url:
+                raise OSError("sin red")
+            return self.fake_download(url, timeout)
+        avisos.download = partial
+        av.fetch()
+        self.assertEqual(av.failed_sources(), ["PT"])
+        boxes = av.coverage()
+        self.assertTrue(avisos.in_coverage(boxes, 40.42, -3.70))       # Madrid
+        self.assertFalse(avisos.in_coverage(boxes, 38.72, -9.14))      # Lisboa
+        self.assertIn("Sin datos recientes de: Portugal", server.freshness("es"))
 
     def test_layer_contract_for_readers(self):
         """Campos estables que leen otros programas (MCP-Maps, RadioChat). No cambiar sin avisar."""
-        av = avisos.Avisos(self.home)
+        av = self.make(["ES", "FR"])
         av.fetch()
         doc = json.loads((self.home / "data" / "avisos.geojson").read_text(encoding="utf-8"))
         self.assertEqual(doc["type"], "FeatureCollection")
@@ -327,20 +472,22 @@ class StateTests(unittest.TestCase):
             self.assertTrue(w < e and s_ < n)
         for f in doc["features"]:
             p = f["properties"]
-            for key in ("level", "phenomenon", "phenomenon_name", "area", "zone", "coastal", "onset", "expires"):
+            for key in ("level", "phenomenon", "phenomenon_name", "area", "zone", "coastal", "onset", "expires",
+                        "source", "country"):
                 self.assertIn(key, p)
             self.assertIn(p["level"], ("amarillo", "naranja", "rojo"))
             self.assertRegex(p["phenomenon"], r"^[A-Z]{2}$")
             self.assertIsInstance(p["coastal"], bool)
-            self.assertEqual(p["coastal"], p["zone"].endswith("C"))
+            if p["source"] == "AEMET":
+                self.assertEqual(p["coastal"], p["zone"].endswith("C"))
             for key in ("onset", "expires"):
                 self.assertIsNotNone(avisos.parse_time(p[key]).tzinfo)
-            self.assertEqual(f["geometry"]["type"], "MultiPolygon")
+            self.assertEqual(f["geometry"]["type"], "MultiPolygon")   # solo avisos con polígono
             lon, lat = f["geometry"]["coordinates"][0][0][0]
-            self.assertTrue(-19 < lon < 5 and 27 < lat < 44)  # [lon, lat], no al revés
+            self.assertTrue(-32 < lon < 45 and 26 < lat < 72)  # [lon, lat], no al revés
 
     def test_failed_fetch_keeps_data(self):
-        av = avisos.Avisos(self.home)
+        av = self.make()
         av.fetch()
 
         def boom(url, timeout=30):
@@ -352,12 +499,12 @@ class StateTests(unittest.TestCase):
         self.assertIn("sin red", av.state["error"])
 
     def test_settings_limits(self):
-        av = avisos.Avisos(self.home)
-        av.save_settings({"interval_min": 1, "channels": ["AC77", "XX"]})
+        av = self.make()
+        av.save_settings({"interval_min": 1, "areas": ["ES-03", "XX", "FR", "ES-99", "IL"]})
         self.assertEqual(av.config["interval_min"], 5)
-        self.assertEqual(av.config["channels"], ["AC77"])
-        av.save_settings({"channels": ["AE", "AC77"]})
-        self.assertEqual(av.config["channels"], ["AE"])
+        self.assertEqual(av.config["areas"], ["ES-03", "FR"])
+        av.save_settings({"areas": ["ES", "ES-03"]})
+        self.assertEqual(av.config["areas"], ["ES"])
 
 
 if __name__ == "__main__":

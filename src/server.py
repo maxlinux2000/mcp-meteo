@@ -7,7 +7,9 @@ Un solo proceso y un solo puerto:
 - GET  /               panel web
 - GET  /api/state      todo lo que dibuja el panel
 - POST /api/*          acciones del panel
-- GET  /avisos.geojson capa de avisos para otros servidores (por ejemplo, MCP-Maps)
+- GET  /setup          configuración inicial (el mismo panel, abierto en «Zonas»)
+- GET  /avisos.geojson capa de avisos con polígono para otros servidores (MCP-Maps, RadioChat)
+- GET  /marcadores.geojson avisos sin polígono, como un punto en el centro de su región
 - GET  /health         para detectar una segunda copia
 """
 from __future__ import annotations
@@ -29,9 +31,11 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from avisos import (  # noqa: E402
-    AEMET_WEB, CHANNELS, LEVEL_LABELS, VERSION, Avisos, UserError, describe, fmt_time,
-    in_coverage, phenomenon_label, status_text, text_lang, write_atomic,
+    AEMET_WEB, LEVEL_LABELS, SOURCE_NAMES, VERSION, Avisos, UserError, alert_text, country_name, describe,
+    fmt_time, in_coverage, phenomenon_label, status_text, write_atomic,
 )
+import areas  # noqa: E402
+from areas import fold  # noqa: E402
 from i18n import LANGS, lang_from_headers, norm, number, t, table  # noqa: E402
 
 HOME = Path(os.environ.get("MCP_METEO_HOME") or Path(__file__).resolve().parent.parent)
@@ -50,7 +54,9 @@ CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline
        "frame-ancestors http://127.0.0.1:* http://localhost:*")
 
 STOP = threading.Event()
+PORT = 0
 TOKEN = ""
+METEOALARM_WEB = "https://meteoalarm.org"
 AV: Avisos | None = None
 
 
@@ -103,22 +109,30 @@ def announce(port: int) -> None:
     data.update({
         "name": NAME,
         "display_name": table("Meteo"),
-        "description": table("Avisos meteorológicos de AEMET"),
+        "description": table("Avisos meteorológicos oficiales de España y Europa"),
         "url": f"http://127.0.0.1:{port}/mcp",
         "web_url": f"http://127.0.0.1:{port}/",
     })
     data.pop("geojson_url", None)  # clave de la v0.1.0; la capa se anuncia en `layers`
-    layer = {"id": "meteo-alerts", "kind": "alerts", "url": f"http://127.0.0.1:{port}/avisos.geojson",
-             "title": table("Avisos meteorológicos"), "refresh_s": 60}
-    others = [x for x in data.get("layers", []) if isinstance(x, dict) and x.get("id") != layer["id"]]
-    data["layers"] = [layer] + others
+    ours = [
+        {"id": "meteo-alerts", "kind": "alerts", "url": f"http://127.0.0.1:{port}/avisos.geojson",
+         "title": table("Avisos meteorológicos"), "refresh_s": 60},
+        {"id": "meteo-markers", "kind": "geojson", "url": f"http://127.0.0.1:{port}/marcadores.geojson",
+         "title": table("Avisos sin zona dibujada"), "refresh_s": 60},
+    ]
+    ids = {x["id"] for x in ours}
+    others = [x for x in data.get("layers", []) if isinstance(x, dict) and x.get("id") not in ids]
+    data["layers"] = ours + others
     data.setdefault("icon", "🌦️")
     data.setdefault("enabled", True)
     if TOKEN:
         data["auth"] = {"type": "bearer", "token_env": TOKEN_VAR}
     else:
         data.pop("auth", None)
-    data.pop("setup_url", None)
+    if AV is not None and not AV.configured():   # configuración inicial pendiente
+        data["setup_url"] = f"http://127.0.0.1:{port}/setup"
+    else:
+        data.pop("setup_url", None)
     write_atomic(MCP_JSON, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
@@ -163,14 +177,37 @@ def local_time(dt: datetime | None) -> str:
     return dt.astimezone().strftime("%d/%m %H:%M") if dt else "?"
 
 
+def sources_label() -> str:
+    used = sorted({"AEMET" if areas.source_of(a) == "ES" else "MeteoAlarm" for a in AV.config["areas"]})
+    return ", ".join(SOURCE_NAMES[x] for x in used) or "AEMET"
+
+
+def area_label(area: str, lang: str) -> str:
+    if area == "ES":
+        return t("Toda España", lang)
+    if area.startswith("ES-"):
+        return areas.PROVINCE_NAMES.get(area[3:], area)
+    return t(areas.COUNTRIES[area][1], lang) if area in areas.COUNTRIES else area
+
+
+def not_configured(lang: str) -> str:
+    return t("Falta la configuración inicial de Meteo: elige en su panel el país o las provincias que quieres vigilar. Hasta entonces no puedo saber si hay avisos.", lang)
+
+
 def freshness(lang: str) -> str:
     updated = AV.updated()
+    src = sources_label()
     if not updated:
-        return t("Todavía no hay datos de AEMET: no puedo confirmar si hay avisos. Usa meteo_update o revisa la conexión.", lang)
+        return t("Todavía no hay datos de {fuente}: no puedo confirmar si hay avisos. Usa meteo_update o revisa la conexión.", lang, fuente=src)
     if AV.is_stale():
-        return t("Los datos de AEMET son de {fecha} y pueden estar anticuados: no puedo confirmar que no haya avisos nuevos.",
-                 lang, fecha=local_time(updated))
-    return t("Datos de AEMET de {fecha}.", lang, fecha=local_time(updated))
+        return t("Los datos de {fuente} son de {fecha} y pueden estar anticuados: no puedo confirmar que no haya avisos nuevos.",
+                 lang, fuente=src, fecha=local_time(updated))
+    text = t("Datos de {fuente} de {fecha}.", lang, fuente=src, fecha=local_time(updated))
+    failed = AV.failed_sources()
+    if failed:
+        names = ", ".join(t("España", lang) if f == "ES" else area_label(f, lang) for f in failed)
+        text += " " + t("Sin datos recientes de: {lista}. Allí no puedo confirmar si hay avisos.", lang, lista=names)
+    return text
 
 
 def paginate(blocks: list[str], page: int, lang: str) -> str:
@@ -203,11 +240,11 @@ def alerts_text(alerts: list[dict], lang: str, page: int, empty: str, note: str 
             head.append(t("No hay avisos en los datos guardados, pero no puedo confirmar que no los haya ahora.", lang))
         else:
             head.append(empty)
-        return "\n".join(head + [t("Fuente: AEMET", lang)])
+        return "\n".join(head + [t("Fuente: {fuente}", lang, fuente=sources_label())])
     head.append(t("Avisos: {n}", lang, n=len(alerts)))
     blocks = [describe(a, lang, now) for a in alerts]
     body = paginate(blocks, page, lang)
-    return "\n".join(head) + "\n\n" + body + "\n\n" + t("Fuente: AEMET", lang)
+    return "\n".join(head) + "\n\n" + body + "\n\n" + t("Fuente: {fuente}", lang, fuente=sources_label())
 
 
 # ---------------------------------------------------------------- MCP
@@ -215,15 +252,16 @@ def alerts_text(alerts: list[dict], lang: str, page: int, empty: str, note: str 
 TOOLS = [
     {
         "name": "meteo_alerts",
-        "description": ("Official AEMET severe-weather warnings (yellow, orange, red) for Spain, active now or "
-                        "starting within the next hours. Filter by warning zone, island, province or region name, "
-                        "and minimum level. AEMET zones are districts, not municipalities: for a town or city, "
+        "description": ("Official severe-weather warnings (yellow, orange, red) for the areas chosen in the Meteo "
+                        "panel: Spain from AEMET, other European countries from MeteoAlarm. Active now or starting "
+                        "within the next hours. Filter by warning zone, island, province, region or country name, "
+                        "and minimum level. Warning zones are districts, not municipalities: for a town or city, "
                         "prefer meteo_alerts_at_point with real coordinates. Only state that there are no "
                         "warnings if the answer says so explicitly."),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "area": {"type": "string", "description": "Island, province, region or AEMET zone name, e.g. 'Tenerife', 'Alicante', 'Pirineo', 'Mallorca'. Empty = all."},
+                "area": {"type": "string", "description": "Island, province, region, country or warning zone name, e.g. 'Tenerife', 'Alicante', 'Pirineo', 'Haute-Savoie', 'Portugal'. Empty = all."},
                 "min_level": {"type": "string", "enum": ["yellow", "orange", "red"], "description": "Minimum level. Default yellow."},
                 "hours": {"type": "integer", "minimum": 1, "maximum": 168, "description": "Look-ahead window in hours. Default 48."},
                 "page": {"type": "integer", "minimum": 1, "description": "Result page, when the answer says there are more."},
@@ -232,14 +270,15 @@ TOOLS = [
     },
     {
         "name": "meteo_alerts_at_point",
-        "description": ("AEMET warnings whose official polygon contains a point (latitude, longitude in WGS84). "
-                        "Best tool for a town, city or address. Take the coordinates from a map or geocoding "
-                        "tool; never estimate them from memory. Same freshness rule as meteo_alerts."),
+        "description": ("Warnings whose official area contains a point (latitude, longitude in WGS84). Best tool "
+                        "for a town, city or address. Take the coordinates from a map or geocoding tool; never "
+                        "estimate them from memory. Some European warnings come without an area drawing: they are "
+                        "listed apart and must be checked by the user. Same freshness rule as meteo_alerts."),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "lat": {"type": "number", "minimum": 26, "maximum": 45},
-                "lon": {"type": "number", "minimum": -19, "maximum": 6},
+                "lat": {"type": "number", "minimum": 26, "maximum": 72},
+                "lon": {"type": "number", "minimum": -32, "maximum": 45},
                 "hours": {"type": "integer", "minimum": 1, "maximum": 168},
             },
             "required": ["lat", "lon"],
@@ -247,7 +286,7 @@ TOOLS = [
     },
     {
         "name": "meteo_update",
-        "description": "Download the latest AEMET warnings now. Only needed if the data is reported as outdated.",
+        "description": "Download the latest warnings now. Only needed if the data is reported as outdated.",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -271,6 +310,8 @@ def as_float(args: dict, key: str) -> float:
 
 
 def call_tool(name: str, args: dict, lang: str) -> str:
+    if name in ("meteo_alerts", "meteo_alerts_at_point", "meteo_update") and not AV.configured():
+        return not_configured(lang)
     if name == "meteo_alerts":
         area = str(args.get("area") or "").strip()
         opts = {"hours": as_int(args, "hours", None), "min_level": str(args.get("min_level") or "")}
@@ -280,10 +321,11 @@ def call_tool(name: str, args: dict, lang: str) -> str:
             if alerts:
                 note = t("Coincidencia aproximada con «{area}»: comprueba que las zonas son las que buscas.", lang, area=area)
         if area and not alerts:
-            # Nunca «no hay avisos»: puede que el nombre no sea el de ninguna zona de AEMET.
-            empty = t("Ningún aviso coincide con «{area}». Las zonas de AEMET son comarcas, islas, provincias y comunidades, no municipios: para un municipio usa meteo_alerts_at_point con sus coordenadas.",  # noqa: E501
+            # Nunca «no hay avisos»: puede que el nombre no sea el de ninguna zona de aviso.
+            empty = t("Ningún aviso coincide con «{area}». Las zonas de aviso son comarcas, islas, provincias, regiones y países, no municipios: para un municipio usa meteo_alerts_at_point con sus coordenadas.",  # noqa: E501
                       lang, area=area)
-            zones = sorted({f"{t(LEVEL_LABELS[a['level']], lang)} · {(a['text'].get('es') or {}).get('area', a['zone'])}"
+            zones = sorted({f"{t(LEVEL_LABELS[a['level']], lang)} · {a.get('area') or a['zone']}"
+                            + ("" if a.get("country", "ES") == "ES" else f" ({country_name(a, lang)})")
                             for a in AV.query(**opts)})
             if zones:
                 empty += "\n" + t("Zonas con avisos: {lista}", lang, lista="; ".join(zones[:25]))
@@ -294,15 +336,18 @@ def call_tool(name: str, args: dict, lang: str) -> str:
         lat, lon = as_float(args, "lat"), as_float(args, "lon")
         hours = as_int(args, "hours", None) or AV.config["hours"]
         alerts = AV.query(hours=hours, lat=lat, lon=lon)
-        boxes = AV.coverage()
-        if boxes is None:
-            empty = t("Solo se vigilan algunas comunidades: no puedo confirmar que no haya avisos en este punto.", lang)
-        elif not in_coverage(boxes, lat, lon):
+        undrawn = AV.undrawn_near(lat, lon, hours)
+        note = ""
+        if undrawn:
+            countries = ", ".join(sorted({country_name(a, lang) for a in undrawn}))
+            note = t("Hay avisos sin zona dibujada en {pais}: revísalos, porque podrían afectar a este punto.", lang, pais=countries)
+            alerts = alerts + undrawn
+        if not in_coverage(AV.coverage(), lat, lon):
             empty = t("Este punto está fuera de la zona vigilada o cerca de una frontera: no puedo confirmar si hay avisos.", lang)
         else:
             empty = t("Ningún aviso cubre el punto ({lat}; {lon}) en las próximas {h} horas.", lang,
                       lat=number(lat, lang, 4), lon=number(lon, lang, 4), h=hours)
-        return alerts_text(alerts, lang, 1, empty)
+        return alerts_text(alerts, lang, 1, empty, note)
     if name == "meteo_update":
         n = AV.fetch()
         return t("Avisos descargados. Avisos activos: {n}", lang, n=n) + "\n" + freshness(lang)
@@ -325,8 +370,9 @@ def handle_mcp(msg: dict, lang: str) -> dict | None:
             "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "mcp-meteo", "version": VERSION},
-            "instructions": ("Severe-weather warnings from AEMET (Spain). If a tool says the data may be outdated, "
-                             "never state that there are no warnings."),
+            "instructions": ("Official severe-weather warnings: AEMET for Spain, MeteoAlarm for other European "
+                             "countries. If a tool says the data may be outdated or cannot confirm, never state "
+                             "that there are no warnings."),
         })
     if method == "ping":
         return ok({})
@@ -345,43 +391,59 @@ def handle_mcp(msg: dict, lang: str) -> dict | None:
 
 def panel_state(lang: str) -> dict:
     now = datetime.now(timezone.utc)
-    tl = text_lang(lang)
     alerts = []
     for a in AV.query(hours=168):
-        txt = a["text"].get(tl) or a["text"].get("es") or {}
-        es = a["text"].get("es") or txt
+        txt = alert_text(a, lang)
+        aemet = a.get("source", "AEMET") == "AEMET"
         alerts.append({
             "id": a["id"], "level": a["level"], "level_label": t(LEVEL_LABELS[a["level"]], lang),
-            "phenomenon": phenomenon_label(a, lang), "area": es.get("area") or a["zone"],
+            "phenomenon": phenomenon_label(a, lang), "area": a.get("area") or a["zone"],
+            "country": "" if a.get("country", "ES") == "ES" else country_name(a, lang),
             "coastal": a["coastal"], "headline": txt.get("headline", ""),
             "description": txt.get("description", ""), "instruction": txt.get("instruction", ""),
             "parameter": txt.get("parameter", ""), "probability": a["probability"],
             "onset": fmt_time(a["onset"]), "expires": fmt_time(a["expires"]),
-            "active": AV.is_active_now(a, now),
+            "active": AV.is_active_now(a, now), "drawn": bool(a["polygons"]),
             "status": status_text(a, lang, now),
-            "web": txt.get("web") or AEMET_WEB,
+            "source": SOURCE_NAMES.get(a.get("source", "AEMET"), ""),
+            "web": txt.get("web") or (AEMET_WEB if aemet else METEOALARM_WEB),
         })
+    chosen = set(AV.config["areas"])
+    spain = {
+        "all": "ES" in chosen,
+        "communities": [{"name": name, "provinces": [
+            {"id": f"ES-{p}", "name": areas.PROVINCE_NAMES[p], "enabled": f"ES-{p}" in chosen} for p in provs]}
+            for _, name, provs in areas.COMMUNITIES],
+    }
+    countries = sorted(({"id": iso, "name": t(name, lang), "enabled": iso in chosen}
+                        for iso, (_, name) in areas.COUNTRIES.items()), key=lambda c: fold(c["name"]))
     return {
         "version": VERSION,
         "busy": AV.busy,
+        "configured": AV.configured(),
+        "chosen": [area_label(a, lang) for a in AV.config["areas"]],
         "updated": local_time(AV.updated()) if AV.updated() else "",
         "stale": AV.is_stale(),
-        "freshness": freshness(lang),
+        "freshness": freshness(lang) if AV.configured() else "",
         "error": t("Último error al descargar: {error}", lang, error=AV.state["error"]) if AV.state.get("error") else "",
         "alerts": alerts,
-        "channels": [{"id": cid, "name": t("Toda España", lang) if cid == "AE" else name,
-                      "enabled": cid in AV.config["channels"]} for cid, name in CHANNELS],
+        "spain": spain,
+        "countries": countries,
         "settings": {k: AV.config[k] for k in ("interval_min", "max_age_min", "hours", "page_chars")},
         "geojson_path": str(AV.geojson_path),
+        "markers_path": str(AV.markers_path),
     }
 
 
 def panel_action(path: str, body: dict) -> None:
     if path == "/api/fetch":
         AV.fetch()
-    elif path == "/api/channels":
-        AV.save_settings({"channels": body.get("channels")})
-        threading.Thread(target=_safe_fetch, daemon=True).start()
+    elif path == "/api/areas":
+        AV.save_settings({"areas": body.get("areas")})
+        if PORT:
+            announce(PORT)  # pone o quita setup_url
+        if AV.configured():
+            threading.Thread(target=_safe_fetch, daemon=True).start()
     elif path == "/api/settings":
         AV.save_settings(body.get("settings") or {})
     else:
@@ -456,7 +518,8 @@ class Handler(BaseHTTPRequestHandler):
     # -- métodos
 
     def do_OPTIONS(self):
-        if not self.host_ok() or self.path.split("?")[0] not in ("/mcp", "/avisos.geojson") or not self.origin_local():
+        if not self.host_ok() or self.path.split("?")[0] not in ("/mcp", "/avisos.geojson", "/marcadores.geojson") \
+                or not self.origin_local():
             return self.send(403)
         extra = self.cors()
         extra.update({
@@ -473,7 +536,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"server": "mcp-meteo", "version": VERSION, "home": str(HOME)})
         if not self.host_ok():
             return self.send(403)
-        if url.path in ("/", "/index.html"):
+        if url.path in ("/", "/index.html", "/setup"):
             body = (WEB / "index.html").read_bytes()
             return self.send(200, body, "text/html; charset=utf-8",
                              {"Content-Security-Policy": CSP, "Referrer-Policy": "no-referrer"})
@@ -485,9 +548,9 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/state":
             lang = norm(parse_qs(url.query).get("lang", [""])[0] or lang_from_headers(self.headers))
             return self.send_json(200, panel_state(lang))
-        if url.path == "/avisos.geojson":
+        if url.path in ("/avisos.geojson", "/marcadores.geojson"):
             try:
-                body = AV.geojson_path.read_bytes()
+                body = (AV.geojson_path if url.path == "/avisos.geojson" else AV.markers_path).read_bytes()
             except OSError:
                 body = b'{"type":"FeatureCollection","features":[]}'
             extra = self.cors()
@@ -547,7 +610,7 @@ def _stop(*_):
 
 
 def main() -> int:
-    global TOKEN, AV
+    global TOKEN, AV, PORT
     if already_running():
         print("mcp-meteo: ya hay una copia en marcha desde esta carpeta. Párala antes de arrancar otra.",
               file=sys.stderr, flush=True)
@@ -557,7 +620,7 @@ def main() -> int:
     TOKEN = load_token()
     AV = Avisos(HOME)
     server = open_server()
-    port = server.server_address[1]
+    port = PORT = server.server_address[1]
     announce(port)  # primero el puerto, después mcp.json
     log(f"MCP en http://127.0.0.1:{port}/mcp · panel en http://127.0.0.1:{port}/")
 

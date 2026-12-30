@@ -34,6 +34,8 @@ class ServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
+        (Path(cls.tmp) / "data").mkdir()
+        (Path(cls.tmp) / "data" / "config.json").write_text(json.dumps({"areas": ["ES"]}), encoding="utf-8")
         env = dict(os.environ, MCP_METEO_HOME=cls.tmp, KASAII_LANG="es", PYTHONUNBUFFERED="1",
                    HTTPS_PROXY="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9", NO_PROXY="127.0.0.1,localhost")
         cls.env = env
@@ -78,6 +80,8 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(self.info["enabled"])
         code, health = request(self.base + "/health")
         self.assertEqual((code, health["server"]), (200, "mcp-meteo"))
+        self.assertNotIn("setup_url", self.info)
+        self.assertEqual([x["id"] for x in self.info["layers"]], ["meteo-alerts", "meteo-markers"])
         layer = self.info["layers"][0]
         self.assertEqual((layer["id"], layer["kind"], layer["refresh_s"]), ("meteo-alerts", "alerts", 60))
         self.assertEqual(layer["url"], self.base + "/avisos.geojson")
@@ -113,7 +117,9 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(code, 403)
         code, state = request(self.base + "/api/state?lang=it")
         self.assertEqual(code, 200)
-        self.assertEqual(state["channels"][0]["name"], "Tutta la Spagna")
+        self.assertTrue(state["configured"])
+        self.assertEqual(state["chosen"], ["Tutta la Spagna"])
+        self.assertEqual(len(state["countries"]), 37)
         code, ok = request(self.base + "/api/settings", {"settings": {"hours": 24}}, {"X-METEO-UI": "1"})
         self.assertEqual(code, 200)
         code, geo = request(self.base + "/avisos.geojson")
@@ -133,3 +139,40 @@ class ServerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SetupTest(unittest.TestCase):
+    """Primera instalación: sin zonas elegidas, mcp.json anuncia setup_url hasta que se elige alguna."""
+
+    def test_setup_flow(self):
+        tmp = tempfile.mkdtemp()
+        env = dict(os.environ, MCP_METEO_HOME=tmp, KASAII_LANG="es", PYTHONUNBUFFERED="1",
+                   HTTPS_PROXY="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9", NO_PROXY="127.0.0.1,localhost")
+        proc = subprocess.Popen([sys.executable, "-X", "utf8", str(ROOT / "src" / "server.py")], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            mcp_json = Path(tmp) / "mcp.json"
+            start = time.monotonic()
+            while not mcp_json.exists() and time.monotonic() - start < 25:
+                time.sleep(0.1)
+            info = json.loads(mcp_json.read_text(encoding="utf-8"))
+            base = info["url"].rsplit("/mcp", 1)[0]
+            self.assertEqual(info["setup_url"], base + "/setup")
+            with urllib.request.urlopen(base + "/setup", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn(b"renderZones", resp.read())
+            token = (Path(tmp) / "mcp-meteo.env").read_text(encoding="utf-8").split("MCP_METEO_TOKEN=")[1].strip()
+            _, reply = request(base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                               "params": {"name": "meteo_alerts", "arguments": {}}},
+                               {"Authorization": f"Bearer {token}"})
+            self.assertIn("Falta la configuración inicial", reply["result"]["content"][0]["text"])
+            code, _ = request(base + "/api/areas", {"areas": ["ES-28"]}, {"X-METEO-UI": "1"})
+            self.assertEqual(code, 200)
+            info = json.loads(mcp_json.read_text(encoding="utf-8"))
+            self.assertNotIn("setup_url", info)
+            code, _ = request(base + "/api/areas", {"areas": []}, {"X-METEO-UI": "1"})
+            self.assertIn("setup_url", json.loads(mcp_json.read_text(encoding="utf-8")))
+        finally:
+            proc.kill()
+            proc.wait()
+            shutil.rmtree(tmp, ignore_errors=True)
